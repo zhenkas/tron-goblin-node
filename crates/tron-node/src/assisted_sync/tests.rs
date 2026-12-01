@@ -1833,6 +1833,133 @@ fn receiver_only_member_records_nothing_and_takes_blocks() {
     assert_eq!(recorded("executing"), 0);
 }
 
+const RING: &[u8] = b"BLOCK_FILLED_SLOTS";
+const RING_POSITION: &[u8] = b"BLOCK_FILLED_SLOTS_INDEX";
+fn set_ring(rt: &AssistRuntime, slots: &[u8], position: i32) {
+    rt.stores.dyn_props.put(RING, slots).unwrap();
+    rt.stores
+        .dyn_props
+        .put(RING_POSITION, &position.to_be_bytes())
+        .unwrap();
+}
+/// The next block as its producer records it: one more filled slot.
+fn bundle_filling_a_slot(rt: &AssistRuntime) -> wire::BlockBundle {
+    let mut out = bundle(rt);
+    let slots = rt.stores.dyn_props.get(RING).unwrap().unwrap();
+    let position = rt.stores.dyn_props.get(RING_POSITION).unwrap().unwrap();
+    let at = i32::from_be_bytes(position.as_slice().try_into().unwrap()) as usize;
+    let mut filled = slots.clone();
+    filled[at] = b'1';
+    let next = ((at + 1) % slots.len()) as i32;
+    out.deltas.push(Delta {
+        store: UndoStoreId::DynProps as u32,
+        key: RING.to_vec(),
+        before: Some(slots),
+        after: Some(filled),
+    });
+    out.deltas.push(Delta {
+        store: UndoStoreId::DynProps as u32,
+        key: RING_POSITION.to_vec(),
+        before: Some(position),
+        after: Some(next.to_be_bytes().to_vec()),
+    });
+    out.deltas
+        .sort_by(|a, b| (a.store, &a.key).cmp(&(b.store, &b.key)));
+    out.before_digest = journal::before_digest_of(&out);
+    out.digest = journal::block_digest(&out);
+    out
+}
+
+#[test]
+fn slot_ring_is_compared_by_its_filled_count_not_by_where_its_cursor_stands() {
+    let t = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.peers[0].allow_donate = true;
+    let donor = rig(&t.path().join("donor"), cfg.clone());
+    let rotated = rig(&t.path().join("rotated"), cfg.clone());
+    let emptier = rig(&t.path().join("emptier"), cfg);
+    // The same seven filled slots of eight, seen from two starting points.
+    set_ring(&donor, b"11011111", 3);
+    set_ring(&rotated, b"11111101", 7);
+    // One slot fewer is a different chain state.
+    set_ring(&emptier, b"11001111", 3);
+
+    let local = bundle_filling_a_slot(&donor);
+    // The same block as each of the other two would have recorded it.
+    let elsewhere = bundle_filling_a_slot(&rotated);
+    assert_eq!(local.before_digest, elsewhere.before_digest);
+    assert_eq!(
+        journal::semantic_digest(&local).unwrap(),
+        journal::semantic_digest(&elsewhere).unwrap()
+    );
+    let fewer = bundle_filling_a_slot(&emptier);
+    assert_ne!(local.before_digest, fewer.before_digest);
+    assert_ne!(
+        journal::semantic_digest(&local).unwrap(),
+        journal::semantic_digest(&fewer).unwrap()
+    );
+
+    donor.import(&local).unwrap();
+    let sent = donor
+        .export_next(&fetch_after_head(&rotated))
+        .unwrap()
+        .unwrap();
+    rotated.import(&sent).unwrap();
+    // The block is taken, and with it the donor's ring: from here on the two
+    // nodes hold the same bytes.
+    for key in [RING, RING_POSITION] {
+        assert_eq!(
+            rotated.stores.dyn_props.get(key).unwrap(),
+            donor.stores.dyn_props.get(key).unwrap()
+        );
+    }
+    // What the block replaced here is this node's own ring, so a rollback
+    // returns it to its own state.
+    let undo = rotated
+        .stores
+        .block_undo
+        .get(&sent.height.to_be_bytes())
+        .unwrap()
+        .unwrap();
+    let undo = BlockUndoRecord::decode(&undo).unwrap();
+    let replaced = |key: &[u8]| {
+        undo.entries
+            .iter()
+            .find(|e| e.key == key)
+            .and_then(|e| e.before.clone())
+            .unwrap()
+    };
+    assert_eq!(replaced(RING), b"11111101");
+    assert_eq!(replaced(RING_POSITION), 7i32.to_be_bytes());
+
+    assert!(emptier
+        .import(&sent)
+        .unwrap_err()
+        .contains("STATE_PREIMAGE_MISMATCH"));
+    assert_eq!(emptier.head().unwrap().0, 0);
+}
+
+#[test]
+fn a_refused_state_keeps_the_node_validating_on_its_own_for_a_while() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), config());
+    r.switch_mode(false).unwrap();
+    let behind = wire::Status {
+        head: 10,
+        solid: 6,
+        solid_id: vec![1; 32],
+        ..Default::default()
+    };
+    r.state_refused(1);
+    // Far behind for as many checks as it takes, and still not taking blocks.
+    for _ in 0..10 {
+        assert!(!r.observe_status(&behind).unwrap());
+    }
+    // Once the pause is over the ordinary rule applies again.
+    r.policy.lock().unwrap().state_refused_at = Instant::now().checked_sub(STATE_REFUSAL_PAUSE);
+    assert!(r.observe_status(&behind).unwrap());
+}
+
 #[test]
 fn records_pack_at_every_level_and_a_foreign_window_is_restarted() {
     let t = tempfile::tempdir().unwrap();

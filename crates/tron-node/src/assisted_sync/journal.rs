@@ -6,6 +6,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     hash::Hasher,
@@ -19,7 +20,32 @@ pub type Result<T> = std::result::Result<T, String>;
 /// them and the undo record is derived from the receiver's own state.
 pub const FORMAT: u32 = 2;
 /// Version this tag whenever canonical write/event semantics change.
-pub const PROFILE: &[u8] = b"tron-assist-v2/deltas-before-hash-ret-native-events";
+pub const PROFILE: &[u8] = b"tron-assist-v3/deltas-before-hash-ret-native-events-slot-ring";
+
+const PROPERTIES: u32 = tron_chainbase::UndoStoreId::DynProps as u32;
+const SLOT_RING: &[u8] = b"BLOCK_FILLED_SLOTS";
+const SLOT_RING_POSITION: &[u8] = b"BLOCK_FILLED_SLOTS_INDEX";
+
+/// A value as two nodes are expected to agree on it. The ring of recent
+/// production slots is the one piece of state whose bytes depend on where a
+/// node's history started: the position of its cursor is arbitrary, and so is
+/// the place of each slot around it. What the chain reads from the ring is the
+/// number of filled slots, so the ring is compared by that number and its
+/// cursor is not compared at all. Everything else is compared as stored.
+pub fn comparable<'a>(store: u32, key: &[u8], value: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
+    let value = value?;
+    Some(if store != PROPERTIES {
+        Cow::Borrowed(value)
+    } else if key == SLOT_RING_POSITION {
+        // Present, with nothing to compare.
+        Cow::Borrowed(&[][..])
+    } else if key == SLOT_RING {
+        let filled = value.iter().filter(|slot| **slot == b'1').count() as u64;
+        Cow::Owned(filled.to_be_bytes().to_vec())
+    } else {
+        Cow::Borrowed(value)
+    })
+}
 
 /// The transmitted form: the same block without the local prior values.
 pub fn bare(block: &BlockBundle) -> BlockBundle {
@@ -63,7 +89,8 @@ pub fn block_digest(block: &BlockBundle) -> Vec<u8> {
 /// One reproducible hash of everything the block's writes replace. Entries
 /// are taken in delta order (sorted by store and key); each contributes its
 /// store, its length-prefixed key and either an "absent" flag or a "present"
-/// flag with the length-prefixed value. The entry count comes first.
+/// flag with the length-prefixed value in its [`comparable`] form. The entry
+/// count comes first.
 pub fn before_digest<'a>(
     entries: impl ExactSizeIterator<Item = (u32, &'a [u8], Option<&'a [u8]>)>,
 ) -> Vec<u8> {
@@ -73,12 +100,12 @@ pub fn before_digest<'a>(
         hash.write(&store.to_be_bytes());
         hash.write(&(key.len() as u64).to_be_bytes());
         hash.write(key);
-        match before {
+        match comparable(store, key, before) {
             None => hash.write(&[0]),
             Some(value) => {
                 hash.write(&[1]);
                 hash.write(&(value.len() as u64).to_be_bytes());
-                hash.write(value);
+                hash.write(&value);
             }
         }
     }
@@ -114,7 +141,8 @@ pub fn undo_record(block: &BlockBundle) -> Result<Vec<u8>> {
 }
 
 /// Proof of the same logical block changes, independent of a prior local hash chain.
-/// Cache-dependent no-op captures do not change state.
+/// Cache-dependent no-op captures do not change state, and values enter in
+/// their [`comparable`] form.
 pub fn semantic_digest(block: &BlockBundle) -> Result<Vec<u8>> {
     if !block.preimages {
         return Err("logical digest requires the block's prior values".into());
@@ -123,6 +151,13 @@ pub fn semantic_digest(block: &BlockBundle) -> Result<Vec<u8>> {
     payload.digest.clear();
     payload.previous_digest.clear();
     payload.before_digest.clear();
+    for d in &mut payload.deltas {
+        if d.store == PROPERTIES && (d.key == SLOT_RING || d.key == SLOT_RING_POSITION) {
+            for value in [&mut d.before, &mut d.after] {
+                *value = comparable(d.store, &d.key, value.as_deref()).map(Cow::into_owned);
+            }
+        }
+    }
     payload.deltas.retain(|d| d.before != d.after);
     Ok(Sha256::digest(payload.encode_to_vec()).to_vec())
 }

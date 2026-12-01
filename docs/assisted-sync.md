@@ -175,7 +175,20 @@ from its own state, computes the same hash and refuses the block with
 its undo record, so undo data is not transmitted either. A refused block also
 raises the critical event `node_cluster_state_mismatch` (for the first such
 block, then at most once in ten minutes): the node keeps validating on its own,
-but two members with different state need attention. A node's own journal
+but two members with different state need attention. After a refusal the node
+does not switch to taking blocks again for ten minutes, however far behind it
+is: the next block would be refused for the same reason, and every attempt
+stops its ordinary sync.
+
+One piece of state is compared by meaning instead of by bytes. The ring of
+recent production slots (`BLOCK_FILLED_SLOTS` with its cursor
+`BLOCK_FILLED_SLOTS_INDEX`) depends on where a node's history started: two
+databases raised from different snapshots can hold the same slots at different
+positions. The chain reads only the number of filled slots, so the hash takes
+that number for the ring and nothing for the cursor. The receiver then writes
+the donor's values like any other change, after which both hold the same bytes.
+
+A node's own journal
 records keep the replaced values next to the changes (`preimages`): they restore
 the undo record after a crash and are stripped again on export. The block digest
 is taken over the transmitted form and is the same with or without them.

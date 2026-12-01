@@ -33,7 +33,15 @@ pub struct ReceiverCursor {
 struct Policy {
     high_checks: u32,
     switched_at: Instant,
+    /// When a partner's block last failed the state comparison.
+    state_refused_at: Option<Instant>,
 }
+
+/// After a block is refused because the two states differ, the next one will
+/// be refused for the same reason. Taking blocks is not tried again for this
+/// long, so that the node spends the time validating on its own instead of
+/// stopping its ordinary sync for every futile attempt.
+const STATE_REFUSAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// One normal/import writer boundary for the entire process. Network reads
 /// never hold it. All mutation work runs on blocking workers.
@@ -135,6 +143,7 @@ impl AssistRuntime {
             policy: Mutex::new(Policy {
                 high_checks: 0,
                 switched_at: Instant::now(),
+                state_refused_at: None,
             }),
             generation: AtomicU64::new(0),
             cluster: Mutex::new(super::cluster::ClusterState::default()),
@@ -365,7 +374,10 @@ impl AssistRuntime {
         if !self.is_assisted() && self.config.automatic && lag > self.config.enter_after_blocks {
             policy.high_checks = policy.high_checks.saturating_add(1);
             let enter = policy.high_checks >= self.config.enter_after_checks
-                && policy.switched_at.elapsed().as_secs() >= self.config.cooldown_seconds;
+                && policy.switched_at.elapsed().as_secs() >= self.config.cooldown_seconds
+                && policy
+                    .state_refused_at
+                    .is_none_or(|at| at.elapsed() >= STATE_REFUSAL_PAUSE);
             drop(policy);
             if enter {
                 self.switch_mode(true)?;
@@ -383,6 +395,15 @@ impl AssistRuntime {
             self.switch_mode(false)?;
         }
         Ok(self.is_assisted())
+    }
+
+    /// A partner's block did not match this node's state: report it and stay
+    /// with ordinary validation for [`STATE_REFUSAL_PAUSE`].
+    pub(super) fn state_refused(&self, height: i64) {
+        if let Ok(mut policy) = self.policy.lock() {
+            policy.state_refused_at = Some(Instant::now());
+        }
+        report_state_mismatch(height);
     }
 
     pub fn recover(&self) -> Result<()> {
@@ -547,7 +568,7 @@ impl AssistRuntime {
                 .map_err(|e| e.to_string())?;
         }
         if journal::before_digest_of(&local) != local.before_digest {
-            report_state_mismatch(local.height);
+            self.state_refused(local.height);
             return Err("STATE_PREIMAGE_MISMATCH: snapshot/writes differ from donor".into());
         }
         local.preimages = true;

@@ -37,8 +37,10 @@ Content-Type: application/json
 {"request_id": "notify-<32 hex>", "severity": "critical", "text": "<JSON: component, code, summary, fingerprint, context>"}
 ```
 
-and treats a 2xx JSON response containing a non-empty `event_id` as the
-acknowledgement. The receiver must treat `request_id` as an idempotency key.
+and treats a 2xx JSON response as the acknowledgement when it contains a
+non-empty `event_id` (the receiver recorded the event) or `"queued": true` (the
+receiver took the request for a recipient it reaches later). The receiver must
+treat `request_id` as an idempotency key.
 
 The installation also supplies `CRITICAL_NOTIFY_COMPONENT` and the absolute, private
 `CRITICAL_NOTIFY_STATE_DIR`. Use a separate state directory per process, outside Git.
@@ -52,8 +54,10 @@ return the original request identity, including after successful delivery.
 Startup loads pending envelopes once; the worker sleeps on a condition variable
 while idle. Only pending failures retry, with bounded exponential delay. Retries
 keep identical request ID, severity and text, including missing or timed-out
-responses. Acknowledgement requires a successful response containing event_id;
-the receiver's event is the durable delivery record. Accepted pending envelopes are
+responses. Acknowledgement requires a successful response containing event_id
+or queued:true; the receiver's record is the durable delivery record. One
+envelope that is never acknowledged holds back every later one, so an answer the
+sender does not recognise silences the process after its first notification. Accepted pending envelopes are
 removed only after acknowledgement. Unexpected/corrupt state disables startup
 with the fixed warning and preserves files.
 

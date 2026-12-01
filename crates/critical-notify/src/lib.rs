@@ -563,14 +563,20 @@ fn send(settings: &Settings, item: &Pending) -> io::Result<()> {
     }
     let result: serde_json::Value =
         serde_json::from_slice(&response[index + 4..]).map_err(|_| invalid())?;
-    if result
-        .get("event_id")
-        .and_then(|value| value.as_str())
-        .is_none_or(|id| id.is_empty())
-    {
+    if !acknowledged(&result) {
         return Err(invalid());
     }
     Ok(())
+}
+/// The receiver has taken the notification: it either names the event it
+/// recorded or says that it queued the request for a recipient it reaches
+/// later. Both are final for the sender; anything else is retried.
+fn acknowledged(result: &serde_json::Value) -> bool {
+    result
+        .get("event_id")
+        .and_then(|value| value.as_str())
+        .is_some_and(|id| !id.is_empty())
+        || result.get("queued").and_then(|value| value.as_bool()) == Some(true)
 }
 
 #[cfg(test)]
@@ -627,6 +633,23 @@ mod tests {
         CriticalEvent::new("storage_failed", "Persistent storage failed")
             .fingerprint(format!("raw private database error {TOKEN}"))
             .context("block", 42)
+    }
+    #[test]
+    fn a_recorded_event_and_a_queued_request_are_both_acknowledgements() {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert!(acknowledged(&json(r#"{"event_id":"evt_1"}"#)));
+        assert!(acknowledged(&json(r#"{"queued":true}"#)));
+        for refused in [
+            r#"{}"#,
+            r#"{"event_id":""}"#,
+            r#"{"event_id":7}"#,
+            r#"{"queued":false}"#,
+            r#"{"queued":"true"}"#,
+            r#"{"error":"sdk_unavailable"}"#,
+            r#"[]"#,
+        ] {
+            assert!(!acknowledged(&json(refused)), "{refused}");
+        }
     }
     #[test]
     fn durable_deduplicated_redacted_http_delivery() {
