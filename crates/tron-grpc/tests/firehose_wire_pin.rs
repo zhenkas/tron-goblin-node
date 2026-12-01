@@ -46,6 +46,8 @@ fn entry_encoding_is_pinned() {
                     token_id: "1000016".into(),
                     rejected: true,
                 }],
+                // Absent on the wire: the golden below predates the field.
+                fee: 0,
             }],
             ..Default::default()
         })),
@@ -67,6 +69,35 @@ fn unwind_encoding_is_pinned() {
         })),
     };
     assert_eq!(hex::encode(entry.encode_to_vec()), "08091a0508d0e29328");
+}
+
+#[test]
+fn transaction_fee_extension_is_additive_and_legacy_is_explicitly_incomplete() {
+    let old = fh::BlockApplied {
+        height: 10,
+        txs: vec![fh::Tx::default()],
+        ..Default::default()
+    };
+    let bytes = old.encode_to_vec();
+    assert_eq!(hex::encode(&bytes), "080a4200");
+    let decoded = fh::BlockApplied::decode(bytes.as_slice()).unwrap();
+    // A stored zero is not a statement that the transaction was free.
+    assert!(!decoded.tx_fees_complete);
+    assert_eq!(decoded.txs[0].fee, 0);
+    let new = fh::BlockApplied {
+        height: 10,
+        txs: vec![fh::Tx {
+            fee: 7,
+            ..Default::default()
+        }],
+        tx_fees_complete: true,
+        ..Default::default()
+    };
+    assert_eq!(hex::encode(new.encode_to_vec()), "080a420258075801");
+    assert_eq!(
+        fh::BlockApplied::decode(new.encode_to_vec().as_slice()).unwrap(),
+        new
+    );
 }
 
 #[test]

@@ -60,6 +60,10 @@ message BlockApplied {
   // False for legacy entries / unavailable capture. Empty + true means no
   // native balance changes; empty + false must NEVER be treated that way.
   bool trx_balances_complete = 10;
+  // True when every transaction below carries its `fee`. False for entries
+  // captured before the field existed or without transaction-info: a zero
+  // `fee` must then NEVER be read as "no fee was charged".
+  bool tx_fees_complete = 11;
 }
 
 message TrxBalanceChange {
@@ -84,6 +88,10 @@ message Tx {
   bytes vm_contract = 8;     // called/created contract for VM txs
   repeated Log logs = 9;             // committed VM logs (empty if reverted)
   repeated InternalTx internal_txs = 10;
+  // Everything the sender was charged for this transaction, in sun
+  // (TransactionInfo.fee). Reverted transactions carry theirs too.
+  // Meaningful only under BlockApplied.tx_fees_complete.
+  int64 fee = 11;
 }
 
 message Log {

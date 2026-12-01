@@ -712,6 +712,7 @@ pub fn build_apply(
                             .collect()
                     })
                     .unwrap_or_default(),
+                fee: info.map(|i| i.fee).unwrap_or(0),
             })
         })
         .collect();
@@ -724,6 +725,8 @@ pub fn build_apply(
         witness: raw.map(|r| r.witness_address.clone()).unwrap_or_default(),
         solidified_height: solidified,
         txinfo_missing,
+        // Every transaction had its transaction-info, so every fee is known.
+        tx_fees_complete: !txinfo_missing,
         txs,
         ..Default::default()
     }
@@ -859,13 +862,20 @@ mod tests {
         assert!(!event.txinfo_missing);
         ret.transactioninfo[0].receipt.as_mut().unwrap().result =
             tron_proto::transaction::result::ContractResult::Revert as i32;
-        assert!(!build_apply(1, &block, Some(&ret), 1).txs[0].success);
+        // A reverted transaction still reports what it cost its sender.
+        ret.transactioninfo[0].fee = 345_000;
+        let reverted = build_apply(1, &block, Some(&ret), 1);
+        assert!(!reverted.txs[0].success);
+        assert_eq!(reverted.txs[0].fee, 345_000);
+        assert!(reverted.tx_fees_complete);
         // A present TransactionRet container is insufficient: every tx needs
         // its own info or the consumer must stop rather than miss events.
         let mut second = block.transactions[0].clone();
         second.raw_data.as_mut().unwrap().data.push(99);
         block.transactions.push(second);
-        assert!(build_apply(1, &block, Some(&ret), 1).txinfo_missing);
+        let partial = build_apply(1, &block, Some(&ret), 1);
+        assert!(partial.txinfo_missing);
+        assert!(!partial.tx_fees_complete, "an unknown fee is not a zero fee");
         std::fs::remove_dir_all(rig.dir).unwrap();
     }
 
