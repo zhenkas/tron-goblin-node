@@ -232,6 +232,7 @@ mod tests {
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let block = tron_proto::Block {
             block_header: Some(BlockHeader {
@@ -241,6 +242,7 @@ mod tests {
                     ..Default::default()
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
             transactions: vec![tx],
         };

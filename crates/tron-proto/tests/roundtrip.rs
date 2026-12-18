@@ -185,6 +185,7 @@ fn block_with_no_transactions_roundtrips() {
         block_header: Some(BlockHeader {
             raw_data: None,
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     let bytes = block.encode_to_vec();

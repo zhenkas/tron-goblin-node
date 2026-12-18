@@ -24,11 +24,14 @@
 //! `tron_chainbase::market_order_price_comparator`). Every other store
 //! uses the default bytewise comparator, matching java.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rusty_leveldb::{Cmp, DefaultCmp, LdbIterator, Options, DB};
+use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess};
+use rusty_leveldb::{Cmp, DefaultCmp, LdbIterator, Options, PosixDiskEnv, Status, DB};
 use tron_chainbase::{KvSource, VisitError};
 
 /// A `rusty_leveldb::Cmp` that delegates ordering to a plain
@@ -77,6 +80,8 @@ pub enum LevelDbError {
         #[source]
         source: rusty_leveldb::Status,
     },
+    #[error("leveldb store {store} was not read in full: {detail}")]
+    Incomplete { store: String, detail: String },
 }
 
 /// Build read-only `rusty-leveldb` options for `store_name`, registering
@@ -110,12 +115,170 @@ fn options_for(store_name: &str) -> Options {
 pub struct LevelDbSource {
     store_name: String,
     db: DB,
+    /// The first table file the reader failed to open, size or read.
+    table_failure: TableFailure,
+}
+
+/// Where [`WatchedEnv`] leaves the first failure on a table file.
+type TableFailure = Rc<RefCell<Option<String>>>;
+
+/// How many tables the reader keeps open at once. A java-tron store can hold
+/// well over a thousand table files (the Nile `proposal` store of 2026-12-16
+/// has about 1200) while a process usually may open 1024 files, so the reader
+/// must not try to keep them all open.
+const MAX_OPEN_TABLES: usize = 128;
+
+fn is_table(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()), Some("ldb" | "sst"))
+}
+
+/// The file access layer handed to `rusty-leveldb`. It does two things the
+/// plain disk layer does not.
+///
+/// It finds java's tables: java-tron's LevelDB (leveldbjni, LevelDB 1.8) names
+/// its table files `NNNNNN.sst`; later LevelDB writes `NNNNNN.ldb` and still
+/// reads `.sst`, while `rusty-leveldb` asks for `.ldb` only. A request for a
+/// missing `.ldb` is answered from the `.sst` of the same number.
+///
+/// It remembers failures: `rusty-leveldb`'s iterators end a level quietly when
+/// a table cannot be opened, so a store would convert "successfully" with rows
+/// missing. Every failed open, size or read of a table file is recorded here
+/// and [`LevelDbSource`] refuses to report such a copy as complete.
+struct WatchedEnv {
+    disk: PosixDiskEnv,
+    failure: TableFailure,
+}
+
+fn note_failure(failure: &TableFailure, what: &str, path: &Path, status: &Status) {
+    let mut slot = failure.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(format!("{what} {}: {status}", path.display()));
+    }
+}
+
+impl WatchedEnv {
+    fn table_path(&self, path: &Path) -> PathBuf {
+        if path.extension().and_then(|e| e.to_str()) == Some("ldb") && !path.exists() {
+            let java_name = path.with_extension("sst");
+            if java_name.exists() {
+                return java_name;
+            }
+        }
+        path.to_path_buf()
+    }
+}
+
+struct WatchedFile {
+    file: Box<dyn RandomAccess>,
+    path: PathBuf,
+    failure: TableFailure,
+}
+
+impl RandomAccess for WatchedFile {
+    fn read_at(&self, off: usize, dst: &mut [u8]) -> rusty_leveldb::Result<usize> {
+        let read = self.file.read_at(off, dst);
+        if let Err(status) = &read {
+            note_failure(&self.failure, "read", &self.path, status);
+        }
+        read
+    }
+}
+
+impl Env for WatchedEnv {
+    fn open_sequential_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn Read>> {
+        self.disk.open_sequential_file(p)
+    }
+
+    fn open_random_access_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn RandomAccess>> {
+        let path = self.table_path(p);
+        match self.disk.open_random_access_file(&path) {
+            Ok(file) => Ok(Box::new(WatchedFile {
+                file,
+                path,
+                failure: self.failure.clone(),
+            })),
+            Err(status) => {
+                note_failure(&self.failure, "open", &path, &status);
+                Err(status)
+            }
+        }
+    }
+
+    fn open_writable_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn Write>> {
+        self.disk.open_writable_file(p)
+    }
+
+    fn open_appendable_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn Write>> {
+        self.disk.open_appendable_file(p)
+    }
+
+    fn exists(&self, p: &Path) -> rusty_leveldb::Result<bool> {
+        self.disk.exists(&self.table_path(p))
+    }
+
+    fn children(&self, p: &Path) -> rusty_leveldb::Result<Vec<PathBuf>> {
+        self.disk.children(p)
+    }
+
+    fn size_of(&self, p: &Path) -> rusty_leveldb::Result<usize> {
+        let path = self.table_path(p);
+        let size = self.disk.size_of(&path);
+        if let Err(status) = &size {
+            if is_table(&path) {
+                note_failure(&self.failure, "size", &path, status);
+            }
+        }
+        size
+    }
+
+    fn delete(&self, p: &Path) -> rusty_leveldb::Result<()> {
+        self.disk.delete(p)
+    }
+
+    fn mkdir(&self, p: &Path) -> rusty_leveldb::Result<()> {
+        self.disk.mkdir(p)
+    }
+
+    fn rmdir(&self, p: &Path) -> rusty_leveldb::Result<()> {
+        self.disk.rmdir(p)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> rusty_leveldb::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn lock(&self, p: &Path) -> rusty_leveldb::Result<FileLock> {
+        self.disk.lock(p)
+    }
+
+    fn unlock(&self, l: FileLock) -> rusty_leveldb::Result<()> {
+        self.disk.unlock(l)
+    }
+
+    fn new_logger(&self, p: &Path) -> rusty_leveldb::Result<Logger> {
+        self.disk.new_logger(p)
+    }
+
+    fn micros(&self) -> u64 {
+        self.disk.micros()
+    }
+
+    fn sleep_for(&self, micros: u32) {
+        self.disk.sleep_for(micros)
+    }
 }
 
 impl LevelDbSource {
     /// Open the LevelDB store directory at `path` read-only.
     pub fn open(path: &Path, store_name: &str) -> Result<Self, LevelDbError> {
-        let db = DB::open(path, options_for(store_name)).map_err(|source| LevelDbError::Open {
+        let table_failure: TableFailure = Rc::new(RefCell::new(None));
+        let mut options = options_for(store_name);
+        options.max_open_files = MAX_OPEN_TABLES;
+        options.env = Rc::new(Box::new(WatchedEnv {
+            disk: PosixDiskEnv::new(),
+            failure: table_failure.clone(),
+        }));
+        let db = DB::open(path, options).map_err(|source| LevelDbError::Open {
             store: store_name.to_string(),
             path: path.display().to_string(),
             source,
@@ -123,7 +286,18 @@ impl LevelDbSource {
         Ok(Self {
             store_name: store_name.to_string(),
             db,
+            table_failure,
         })
+    }
+
+    fn check_tables_read(&self) -> Result<(), LevelDbError> {
+        match self.table_failure.borrow().as_ref() {
+            Some(detail) => Err(LevelDbError::Incomplete {
+                store: self.store_name.clone(),
+                detail: detail.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -148,6 +322,9 @@ impl KvSource for LevelDbSource {
         while let Some((k, v)) = iter.next() {
             f(&k, &v)?;
         }
+        // The iterator ends the same way on the last row and on a table it
+        // could not read; only the file layer knows which it was.
+        self.check_tables_read()?;
         Ok(())
     }
 }

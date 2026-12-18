@@ -247,6 +247,7 @@ fn run(f: &Fixture) -> (AccountResource, AccountResource) {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &f.caller_priv).expect("sign tx");
     let txs = vec![tx];

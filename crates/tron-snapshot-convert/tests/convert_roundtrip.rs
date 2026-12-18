@@ -181,6 +181,87 @@ fn keep_source_preserves_originals() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+/// java-tron's LevelDB names its tables `NNNNNN.sst` (seen in the official
+/// Nile snapshot of 2026-12-16); the reader used here looks for `.ldb`. A
+/// snapshot with `.sst` tables converts, and with `--keep-source` the source
+/// directory holds the same files afterwards as before.
+#[test]
+fn tables_named_sst_as_java_writes_them_convert_and_the_source_is_left_as_found() {
+    let (snap, rows) = build_snapshot("sst");
+    let mut renamed = 0;
+    for store in rows.keys() {
+        for entry in std::fs::read_dir(snap.join(store)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("ldb") {
+                std::fs::rename(&path, path.with_extension("sst")).unwrap();
+                renamed += 1;
+            }
+        }
+    }
+    assert!(renamed > 3, "the fixture must hold real table files, renamed {renamed}");
+    let listing = |store: &str| {
+        let mut names: Vec<String> = std::fs::read_dir(snap.join(store))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".sst") || n.ends_with(".ldb"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before: Vec<Vec<String>> = rows.keys().map(|s| listing(s)).collect();
+
+    let data_dir = tmp("sst-dest");
+    let opts = ConvertOptions { data_dir: data_dir.clone(), compression_zstd: false, keep_source: true };
+    let mut progress = |_l: &str| {};
+    let report = convert_from_directory(&snap, &opts, &mut progress).expect("convert");
+    assert_eq!(report.converted_count(), 3);
+    for (store, expected) in &rows {
+        assert_store_matches(&data_dir, store, expected);
+    }
+    let after: Vec<Vec<String>> = rows.keys().map(|s| listing(s)).collect();
+    assert_eq!(before, after, "the tables of the source must be the ones it came with");
+
+    let _ = std::fs::remove_dir_all(&snap);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// The LevelDB reader ends a level quietly when it cannot open one of its
+/// tables, so the copy used to "succeed" with rows missing (seen on the Nile
+/// snapshot of 2026-12-16: `delegation` came out with 76M of 192M rows). A
+/// table that cannot be read fails the conversion, and the store is neither
+/// marked done nor its source deleted.
+#[test]
+fn a_table_that_cannot_be_read_fails_the_conversion_instead_of_losing_rows() {
+    let (snap, _rows) = build_snapshot("lost-table");
+    let mut tables: Vec<PathBuf> = std::fs::read_dir(snap.join("account"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ldb"))
+        .collect();
+    tables.sort();
+    assert!(tables.len() > 2, "the fixture must hold several tables, has {}", tables.len());
+    // A missing table is caught when the store is opened; one that is there
+    // but cannot be read (here: a directory under the table's name) is not.
+    let unreadable = &tables[tables.len() / 2];
+    std::fs::remove_file(unreadable).unwrap();
+    std::fs::create_dir(unreadable).unwrap();
+
+    let data_dir = tmp("lost-table-dest");
+    let opts = ConvertOptions { data_dir: data_dir.clone(), compression_zstd: false, keep_source: false };
+    let mut progress = |_l: &str| {};
+    let err = convert_from_directory(&snap, &opts, &mut progress)
+        .expect_err("a store with an unreadable table must not convert");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("account") && msg.contains("not read in full"),
+        "expected the incomplete read of `account` to be named, got: {msg}"
+    );
+    assert!(snap.join("account").exists(), "the source of a failed store stays");
+
+    let _ = std::fs::remove_dir_all(&snap);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 #[test]
 fn resume_skips_already_done_stores() {
     let (snap, rows) = build_snapshot("resume");

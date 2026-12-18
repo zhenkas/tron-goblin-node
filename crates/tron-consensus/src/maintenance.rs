@@ -587,7 +587,7 @@ fn try_remove_the_power_of_the_gr(
     if dyn_props.get_long(REMOVE_THE_POWER_OF_THE_GR) != Some(1) {
         return Ok(());
     }
-    for gr in tron_types::mainnet_witnesses() {
+    for gr in tron_types::genesis_witnesses() {
         let addr = Address::from_raw(gr.address);
         if let Some(mut witness) = witnesses.get(&addr)? {
             witness.vote_count = witness.vote_count.saturating_sub(gr.vote_count);

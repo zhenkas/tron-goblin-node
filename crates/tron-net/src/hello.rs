@@ -96,6 +96,9 @@ pub fn build_hello(inputs: HelloInputs<'_>) -> HelloMessage {
         node_type: inputs.node_type,
         lowest_block_num: inputs.lowest_block_num,
         code_version: inputs.code_version.to_vec(),
+        // A witness node's post-quantum proof of identity; a full node
+        // carries none, like `signature`.
+        pq_auth_sig: None,
     }
 }
 

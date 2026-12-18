@@ -132,6 +132,12 @@ pub struct ProposalSet {
     /// data starts with 0xEF, and `TransactionTrace.pay` stores the energy
     /// reset of a zero-energy success.
     pub allow_tvm_resource_optimization: bool,
+    /// `ALLOW_FN_DSA_512` (proposal 1000, TIP-899): the Falcon-512
+    /// precompiles. Read only on a chain that runs the post-quantum release;
+    /// elsewhere the key has no meaning and the flag is off.
+    pub allow_fn_dsa_512: bool,
+    /// `ALLOW_ML_DSA_44` (proposal 1001), under the same condition.
+    pub allow_ml_dsa_44: bool,
 }
 
 impl ProposalSet {
@@ -171,11 +177,15 @@ impl ProposalSet {
                 b"ALLOW_HIGHER_LIMIT_FOR_MAX_CPU_TIME_OF_ONE_TX",
             ),
             allow_energy_adjustment: flag(b"ALLOW_ENERGY_ADJUSTMENT"),
-            fork_4_8_2_2: dps.fork_passed(tron_chainbase::fork::VERSION_4_8_2_2),
-            fork_4_8_2_3: dps.fork_passed(tron_chainbase::fork::VERSION_4_8_2_3),
+            fork_4_8_2_2: dps.release_passed(tron_chainbase::fork::Release::V4_8_2_2),
+            fork_4_8_2_3: dps.release_passed(tron_chainbase::fork::Release::V4_8_2_3),
             allow_optimize_tvm_storage: dps.allow_tvm_storage_optimization(),
             allow_tvm_vote_power_optimization: flag(b"ALLOW_TVM_VOTE_POWER_OPTIMIZATION"),
             allow_tvm_resource_optimization: flag(b"ALLOW_TVM_RESOURCE_OPTIMIZATION"),
+            allow_fn_dsa_512: tron_chainbase::fork::chain_knows_pq()
+                && dps.pq_scheme_allowed(tron_crypto::pq::PqScheme::FnDsa512),
+            allow_ml_dsa_44: tron_chainbase::fork::chain_knows_pq()
+                && dps.pq_scheme_allowed(tron_crypto::pq::PqScheme::MlDsa44),
         }
     }
 
@@ -218,6 +228,9 @@ impl ProposalSet {
             // Proposals 103 / 104 (java-tron 4.8.3) are not active on mainnet.
             allow_tvm_vote_power_optimization: false,
             allow_tvm_resource_optimization: false,
+            // Mainnet does not run the post-quantum release.
+            allow_fn_dsa_512: false,
+            allow_ml_dsa_44: false,
         }
     }
 

@@ -523,6 +523,127 @@ fn same_tx_created_contract_suicide_persists_fresh_heir() {
     assert_eq!(heir_acc.create_time, 1_700_000_000_000);
 }
 
+/// A top-level `CreateSmartContract` whose constructor is `PUSH20 <heir>
+/// SELFDESTRUCT` (mainnet, e.g. the deploys by TXS9qiSTmp5emt8NqCJe3Yt485sS9cpBX3
+/// and tx 5edc2160…e764 at block 88,247,433).
+///
+/// java registers the contract with `putNewContract` before the constructor
+/// runs, so `isNewContract` holds and `suicide2` takes the destroying path with
+/// proposal #94 active too; `TransactionTrace.finalization` then removes the
+/// account, code and contract rows. A mainnet state comparison at block
+/// 88,671,735 found eleven such addresses still present in our state — account,
+/// contract and ABI rows — and absent from java's.
+fn deploy_that_destroys_itself_leaves_no_rows(restriction: bool) {
+    let stores = fresh_stores(restriction);
+    stores.dynamic_properties.put_long(b"ALLOW_TVM_CONSTANTINOPLE", 1);
+    let caller = tron_addr(0x11);
+    let heir = tron_addr(0xe1);
+    install_caller(&stores, caller, 1_000_000_000);
+    install_caller(&stores, heir, 5);
+
+    let tx_id = [7u8; 32];
+    let create = tron_proto::CreateSmartContract {
+        owner_address: caller.to_vec(),
+        new_contract: Some(tron_proto::SmartContract {
+            origin_address: caller.to_vec(),
+            bytecode: suicide_bytecode(heir),
+            name: b"a".to_vec(),
+            call_value: 1_000,
+            abi: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let block = VmBlockEnv {
+        block_number: 100,
+        block_timestamp_ms: 1_700_000_000_000,
+        ..Default::default()
+    };
+    let out = tron_tvm::execute::execute_create(&stores, block, &create, &tx_id, 1_000_000);
+    assert!(matches!(out, VmOutcome::Success { .. }), "{out:?}");
+
+    let deployed = Address::from_raw(tron_tvm::execute::derive_top_level_contract_address(
+        &tx_id, &caller,
+    ));
+    assert!(
+        stores.accounts.get(&deployed).unwrap().is_none(),
+        "no account row may be left (restriction {restriction})"
+    );
+    assert!(
+        stores.code.get(deployed.as_bytes()).unwrap().is_none(),
+        "no code row may be left (restriction {restriction})"
+    );
+    assert!(
+        stores.contracts.as_ref().unwrap().get(&deployed).unwrap().is_none(),
+        "no contract row may be left (restriction {restriction})"
+    );
+    assert!(
+        !stores.abi.as_ref().unwrap().contains(&deployed).unwrap(),
+        "no ABI row may be left (restriction {restriction})"
+    );
+    assert_eq!(balance_of(&stores, heir), 5 + 1_000, "the heir receives the endowment");
+}
+
+/// java commits a transaction's storage cache (`commitStorageCache`) whether or
+/// not the contract destroyed itself in it, and `deleteContract` afterwards
+/// removes the account, code, contract and abi — never storage rows. So a slot
+/// written by a contract that dies in the same transaction stays behind. The
+/// mainnet snapshot of 2026-12-08 holds two such rows with no contract; our
+/// state had neither.
+#[test]
+fn storage_written_before_self_destruction_stays_behind() {
+    let rows = mem();
+    let mut stores = fresh_stores(true);
+    stores.storage = Arc::new(tron_chainbase::StorageRowStore::new(rows.clone()));
+    stores.dynamic_properties.put_long(b"ALLOW_TVM_CONSTANTINOPLE", 1);
+    let caller = tron_addr(0x12);
+    let heir = tron_addr(0xe2);
+    install_caller(&stores, caller, 1_000_000_000);
+    install_caller(&stores, heir, 5);
+
+    // Constructor: SSTORE(0, 7), then SELFDESTRUCT(heir).
+    let mut constructor = vec![0x60, 0x07, 0x60, 0x00, 0x55];
+    constructor.extend_from_slice(&suicide_bytecode(heir));
+    let create = tron_proto::CreateSmartContract {
+        owner_address: caller.to_vec(),
+        new_contract: Some(tron_proto::SmartContract {
+            origin_address: caller.to_vec(),
+            bytecode: constructor,
+            name: b"a".to_vec(),
+            abi: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let block = VmBlockEnv {
+        block_number: 100,
+        block_timestamp_ms: 1_700_000_000_000,
+        ..Default::default()
+    };
+    let tx_id = [8u8; 32];
+    let out = tron_tvm::execute::execute_create(&stores, block, &create, &tx_id, 1_000_000);
+    assert!(matches!(out, VmOutcome::Success { .. }), "{out:?}");
+
+    let deployed = Address::from_raw(tron_tvm::execute::derive_top_level_contract_address(
+        &tx_id, &caller,
+    ));
+    assert!(stores.accounts.get(&deployed).unwrap().is_none(), "the contract is gone");
+    let left: Vec<Vec<u8>> = rows.scan_prefix(&[]).unwrap().into_iter().map(|(_, v)| v).collect();
+    let mut seven = vec![0u8; 32];
+    seven[31] = 7;
+    assert_eq!(left, vec![seven], "its one written slot is still stored");
+}
+
+#[test]
+fn deploy_that_destroys_itself_leaves_no_rows_before_restriction() {
+    deploy_that_destroys_itself_leaves_no_rows(false);
+}
+
+#[test]
+fn deploy_that_destroys_itself_leaves_no_rows_under_restriction() {
+    deploy_that_destroys_itself_leaves_no_rows(true);
+}
+
 // ---------------------------------------------------------------------------
 // ALLOW_TVM_SOLIDITY_059 (#32): SELFDESTRUCT may not create its obtainer
 // before the proposal activates.

@@ -520,6 +520,7 @@ fn shielded_tx(contract: ShieldedTransferContract) -> tron_proto::Transaction {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 

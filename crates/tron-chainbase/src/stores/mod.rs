@@ -85,7 +85,7 @@ pub use market_stores::{
 };
 pub use nullifier_store::NullifierStore;
 pub use pbft_sign_data_store::PbftSignDataStore;
-pub use proposal_store::ProposalStore;
+pub use proposal_store::{parameter_order as proposal_parameter_order, ProposalStore};
 pub use recent_block_store::RecentBlockStore;
 pub use recent_transaction_store::RecentTransactionStore;
 pub use reward_vi_store::RewardViStore;

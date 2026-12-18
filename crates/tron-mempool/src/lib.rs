@@ -354,7 +354,9 @@ impl TxMempool {
             .as_ref()
             .ok_or(MempoolError::MissingRawData)?;
 
-        if tx.signature.is_empty() {
+        // Where the chain's software knows post-quantum signatures, a
+        // transaction may be authorised by those alone.
+        if tron_chainbase::fork::total_signature_count(&tx) == 0 {
             return Err(MempoolError::NoSignatures);
         }
         // java-tron 4.8.2 rejects (and disconnects the sender over) any tx whose
@@ -820,6 +822,7 @@ mod tests {
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         tron_types::sign_transaction(&mut tx, &PRIV).unwrap();
         tx.encode_to_vec()
@@ -957,6 +960,7 @@ mod tests {
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let err = m.submit(&tx.encode_to_vec()).unwrap_err();
         assert!(matches!(err, MempoolError::NoSignatures));

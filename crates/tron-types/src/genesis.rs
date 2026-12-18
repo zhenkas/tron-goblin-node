@@ -119,6 +119,7 @@ pub fn build_genesis_block(inputs: &GenesisInputs<'_>) -> Block {
         block_header: Some(BlockHeader {
             raw_data: Some(raw),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     }
 }
@@ -168,6 +169,7 @@ fn genesis_transaction(to_address: [u8; 21], amount: i64) -> Transaction {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 
@@ -295,9 +297,96 @@ pub fn mainnet_witnesses() -> &'static [GenesisWitness] {
     })
 }
 
+/// Nile's `genesis.block.assets` (`config-nile.conf` of the Nile java-tron
+/// branch). Unlike mainnet, Sun starts with the same balance as Zion.
+const NILE_ASSET_CONFIG: &[(&str, i64, &str)] = &[
+    ("TMWXhuxiT1KczhBxCseCDDsrhmpYGUcoA9", 99_000_000_000_000_000, "Zion"),
+    ("TN21Wx2yoNYiZ7znuQonmZMJnH5Vdfxu78", 99_000_000_000_000_000, "Sun"),
+    ("TDPJULRzVtzVjnBmZvfaTcTNQ2tsVi6XxQ", i64::MIN, "Blackhole"),
+];
+
+/// Nile's `genesis.block.witnesses`.
+const NILE_WITNESS_CONFIG: &[(&str, i64, &str)] = &[
+    ("TD23EqH3ixYMYh8CMXKdHyQWjePi3KQvxV", 100_000_026, "http://GR1.com"),
+    ("TCm4Lz1uP3tQm3jzpwFTG6o5UvSTA2XEHc", 100_000_025, "http://GR2.com"),
+    ("TTgDUgREiPBeY3iudD5e2eEibE4v4CE8C9", 100_000_024, "http://GR3.com"),
+    ("TFVDe7kMEmb8EuUxxp42kocQY1fFY727WS", 100_000_023, "http://GR4.com"),
+    ("TY4NSjctzTchHkhaCskVc5zQtnX9s1uxAX", 100_000_022, "http://GR5.com"),
+    ("TWSMPrm6aizvsJmPnjMB7x3UExJfRhyQhd", 100_000_021, "http://GR6.com"),
+    ("TKwLkSaCvqqpAB44qaHGTohCTCFoYw7ecy", 100_000_020, "http://GR7.com"),
+    ("TDsYmm1St9r4UZebDGWBcTMtfYTw9YX5h4", 100_000_019, "http://GR8.com"),
+    ("TFEQbWAPxhbUr1P14y9UJBUZo3LgtdqTS7", 100_000_018, "http://GR9.com"),
+    ("TCynAi8tb7UWP7uhLv6fe971KLm2KT8tcs", 100_000_017, "http://GR10.com"),
+    ("TC2YsLp4rzrt3AbeN3EryoSywrBjEUVCq3", 100_000_016, "http://GR11.com"),
+    ("THxMKH1uaL5FpURujkQR7u2sNZ2n5PSsiH", 100_000_015, "http://GR12.com"),
+    ("TWbzgoHimDcXWy19ts1An8bxA4JKjcYHeG", 100_000_014, "http://GR13.com"),
+    ("TW2LmXnVCEaxuVtQN8gZR1ixT5PNm4QLft", 100_000_013, "http://GR14.com"),
+    ("TVuqk4rYYVHVA6j6sSEnaLexhhoQhN8nyZ", 100_000_012, "http://GR15.com"),
+    ("TVMZu5ptZPhhkZ3Kaagkq35FmyuKNvUKJV", 100_000_011, "http://GR16.com"),
+    ("TFDHT8PqUrL2Bd8DeysSiHHBAEMidZgkhx", 100_000_010, "http://GR17.com"),
+    ("TVqz5Bj3M1uEenaSsw2NnXvTWChPj6K3hb", 100_000_009, "http://GR18.com"),
+    ("TSt8YNpARJkhdMdEV4C7ajH1tFHpZWzF1T", 100_000_008, "http://GR19.com"),
+    ("TTxWDjEb3Be1Ax8BCvK48cnaorZofLq2C9", 100_000_007, "http://GR20.com"),
+    ("TU5T838YtyZtEQKpnXEdRz3d8hJn6WHhjw", 100_000_006, "http://GR21.com"),
+    ("TRuSs1MpL3o2hzhU8r6HLC7WtDyVE9hsF6", 100_000_005, "http://GR22.com"),
+    ("TYMCoCZyAjWkWdUfEHg1oZQYbLKev282ou", 100_000_004, "http://GR23.com"),
+    ("TQvAyGATpLZymHbpeaRozJCKqSeRWVNhCJ", 100_000_003, "http://GR24.com"),
+    ("TYDd9nskbhJmLLNoe4yV2Z1SYtGjNa8wyg", 100_000_002, "http://GR25.com"),
+    ("TS5991Geh2qeHtw46rskpJyn6hFNbuZGGc", 100_000_001, "http://GR26.com"),
+    ("TKnn5MBnmXXeKdu9dxKVfKk4n1YdCeSRGr", 100_000_000, "http://GR27.com"),
+];
+
+fn decode(b58: &str) -> [u8; 21] {
+    *tron_crypto::base58check::decode_address(b58)
+        .expect("genesis base58 address must decode")
+        .as_bytes()
+}
+
+/// Inputs of the Nile genesis block. It shares mainnet's parent hash,
+/// timestamp and witness quote; the three accounts differ.
+pub fn nile_inputs() -> GenesisInputs<'static> {
+    use std::sync::OnceLock;
+    static ASSETS: OnceLock<Vec<GenesisAsset>> = OnceLock::new();
+    let assets = ASSETS.get_or_init(|| {
+        NILE_ASSET_CONFIG
+            .iter()
+            .map(|(b58, balance, name)| GenesisAsset { address: decode(b58), balance: *balance, name })
+            .collect()
+    });
+    GenesisInputs {
+        timestamp: 0,
+        parent_hash: MAINNET_PARENT_HASH,
+        assets,
+        witness_address: MAINNET_WITNESS_QUOTE,
+    }
+}
+
+/// The 27 genesis representatives of Nile.
+pub fn nile_witnesses() -> &'static [GenesisWitness] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<GenesisWitness>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        NILE_WITNESS_CONFIG
+            .iter()
+            .map(|(b58, vc, url)| GenesisWitness { address: decode(b58), vote_count: *vc, url })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The genesis `BlockId` every Nile node reports (`getblockbynum 0`,
+    /// read from nile.trongrid.io on 2026-12-17).
+    #[test]
+    fn nile_genesis_block_id_matches_the_network() {
+        assert_eq!(
+            hex::encode(genesis_block_id(&nile_inputs()).as_bytes()),
+            "0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc"
+        );
+        assert_eq!(nile_witnesses().len(), 27);
+    }
 
     /// The canonical TRON mainnet genesis `BlockId`, as published on
     /// every mainnet node and block explorer. Layout is

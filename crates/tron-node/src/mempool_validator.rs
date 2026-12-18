@@ -139,7 +139,7 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
             let ty0 = ContractType::try_from(contract0.r#type)
                 .map_err(|_| format!("unknown contract type {}", contract0.r#type))?;
             // `consumeMultiSignFee` — a tx with more than one signature pays it.
-            if tx.signature.len() > 1 {
+            if tron_chainbase::fork::total_signature_count(tx) > 1 {
                 let fee = dyn_props.multi_sign_fee();
                 if fee > 0 {
                     charge_flat_fee(&accounts, &dyn_props, contract0, ty0, fee)
@@ -312,6 +312,7 @@ mod tests {
             signature: vec![vec![0u8; 65]], // single (dummy) signature
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         }
     }
 

@@ -1,0 +1,10 @@
+[package]
+name = "pinned-tls"
+version = "0.1.0"
+edition = "2021"
+description = "TLS between two programs that each hold the other's certificate and trust nothing else"
+license = "MIT"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"

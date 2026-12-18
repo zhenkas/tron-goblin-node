@@ -775,9 +775,19 @@ impl<
     }
 
     fn tron_record_created_contract(&mut self, address: Address, creator: Address, is_create2: bool) {
-        self.journaled_state
-            .db_mut()
-            .tron_record_created_contract(address, creator, is_create2)
+        // Read before the create's own endowment moves: a balance here can only
+        // come from a value transfer earlier in this transaction (or from an
+        // account the store already has, which the database sees by itself).
+        let funded = self
+            .journaled_state
+            .load_account(address)
+            .map(|account| !account.data.info.balance.is_zero())
+            .unwrap_or(false);
+        let db = self.journaled_state.db_mut();
+        db.tron_record_created_contract(address, creator, is_create2);
+        if funded {
+            db.tron_note_created_onto_funded(address);
+        }
     }
 
     fn tron_freeze_expire_time(
@@ -880,6 +890,7 @@ impl<
         resource_type: u32,
         receiver_address: Option<Address>,
     ) -> i64 {
+        self.note_tron_in_flight_balance(caller);
         let result = self
             .journaled_state
             .db_mut()
@@ -889,6 +900,7 @@ impl<
     }
 
     fn tron_vote_witness(&mut self, caller: Address, witnesses: &[(Address, i64)]) -> i64 {
+        self.note_tron_in_flight_balance(caller);
         let result = self.journaled_state.db_mut().tron_vote_witness(caller, witnesses);
         self.apply_tron_balance_delta();
         result
@@ -899,6 +911,7 @@ impl<
     }
 
     fn tron_withdraw_reward(&mut self, caller: Address) -> i64 {
+        self.note_tron_in_flight_balance(caller);
         let result = self.journaled_state.db_mut().tron_withdraw_reward(caller);
         self.apply_tron_balance_delta();
         result
@@ -929,6 +942,7 @@ impl<
         unfreeze_balance: i64,
         resource_type: u32,
     ) -> i64 {
+        self.note_tron_in_flight_balance(caller);
         let result = self.journaled_state.db_mut().tron_unfreeze_balance_v2(
             caller,
             unfreeze_balance,
@@ -1019,6 +1033,23 @@ impl<
                 let abs = (-delta) as u64;
                 let _ = self.journaled_state.balance_decr(address, U256::from(abs));
             }
+        }
+    }
+
+    /// Hand the database the journal's balance for `address` (see
+    /// `TronDatabaseExt::tron_note_in_flight_balance`).
+    fn note_tron_in_flight_balance(&mut self, address: Address) {
+        let balance = self
+            .journaled_state
+            .load_account(address)
+            .ok()
+            .map(|account| account.data.info.balance);
+        if let Some(balance) = balance {
+            let balance: u128 = balance.try_into().unwrap_or(u128::MAX);
+            let balance = balance.min(i64::MAX as u128) as i64;
+            self.journaled_state
+                .db_mut()
+                .tron_note_in_flight_balance(address, balance);
         }
     }
 

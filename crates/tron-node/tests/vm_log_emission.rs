@@ -252,6 +252,7 @@ fn build_trigger_tx(
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, caller_priv).expect("sign");
     tx
@@ -279,6 +280,7 @@ fn build_block(
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: txs,
     };

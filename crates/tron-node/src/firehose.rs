@@ -123,6 +123,62 @@ struct Inner {
     /// Height of the newest entry (`-1` = empty log).
     head_height: i64,
     blocks_since_sync: u32,
+    /// Height → block id of the entries the log holds ABOVE the chain head it
+    /// was opened against, when both are the same chain (the state was put
+    /// back to an earlier block of it, e.g. from a snapshot). A block applied
+    /// again with the id recorded here is already in the log and is not
+    /// appended a second time. Empty in ordinary operation.
+    ahead: std::collections::BTreeMap<i64, Vec<u8>>,
+}
+
+/// What a consumer that has read the whole log holds from `floor` upward:
+/// height → block id, after every `UNWIND` and re-`APPLY` in the log has taken
+/// effect. Reads whole segments from the newest back to the one that reaches
+/// `floor`.
+fn logged_chain_from(
+    reader: &tron_index::FirehoseLogReader,
+    floor: i64,
+) -> Result<std::collections::BTreeMap<i64, Vec<u8>>, IndexError> {
+    // Per segment, newest first: (height, Some(id)) for an APPLY,
+    // (to_height, None) for an UNWIND.
+    let mut newest_first: Vec<Vec<(i64, Option<Vec<u8>>)>> = Vec::new();
+    for first_seq in reader.segment_starts()?.into_iter().rev() {
+        let mut events = Vec::new();
+        let mut reaches_floor = false;
+        let mut bad = None;
+        reader.scan_segment(first_seq, |_, payload| match fh::Entry::decode(payload) {
+            Ok(entry) => match entry.event {
+                Some(fh::entry::Event::Apply(a)) => {
+                    reaches_floor |= a.height <= floor;
+                    events.push((a.height, Some(a.block_id)));
+                }
+                Some(fh::entry::Event::Unwind(u)) => events.push((u.to_height, None)),
+                None => {}
+            },
+            Err(e) => bad = Some(e.to_string()),
+        })?;
+        if let Some(e) = bad {
+            return Err(IndexError::Corrupt(format!("firehose entry undecodable: {e}")));
+        }
+        newest_first.push(events);
+        if reaches_floor {
+            break;
+        }
+    }
+    let mut chain = std::collections::BTreeMap::new();
+    for (height, id) in newest_first.into_iter().rev().flatten() {
+        match id {
+            Some(id) => {
+                chain.split_off(&height);
+                chain.insert(height, id);
+            }
+            None => {
+                chain.split_off(&(height + 1));
+            }
+        }
+    }
+    chain.retain(|height, _| *height >= floor);
+    Ok(chain)
 }
 
 impl FirehoseWriter {
@@ -187,7 +243,38 @@ impl FirehoseWriter {
         //       re-derive above it (via the store-derived gap repair on the
         //       next apply). If solidified can't be read, drop just the
         //       orphaned head block (correct for the dominant 1-block tip fork).
-        let reconcile_to = if head_height > consensus_head {
+        //
+        // Neither applies when the log is ahead of a chain head it AGREES
+        // with: the block id it recorded at the head's height is the canonical
+        // one. Block ids chain, so everything the log holds up to there is the
+        // canonical chain, and what it holds above is this chain's own future
+        // as it was before the state was put back (a snapshot of an earlier
+        // block restored under the same log). Consumers already have those
+        // blocks; they stay, and each is checked against the block the node
+        // applies at that height again (`on_block_applied`). An entry that
+        // turns out different is unwound then, as any reorg is.
+        let mut ahead = std::collections::BTreeMap::new();
+        if head_height > consensus_head && consensus_head_opt.is_some() {
+            let canonical = BlockIndexStore::new(block_index.clone())
+                .get(consensus_head)
+                .ok()
+                .map(|id| id.as_bytes().to_vec());
+            // The entry at the head's own height stays in the map: start-up
+            // recovery hands the head block to the log once more.
+            let logged = logged_chain_from(&log.reader(), consensus_head)?;
+            if canonical.is_some() && logged.get(&consensus_head) == canonical.as_ref() {
+                tracing::info!(
+                    log_head = head_height,
+                    consensus_head,
+                    "firehose: the log is ahead of the chain head and agrees with it; \
+                     keeping it, blocks applied again are checked against it"
+                );
+                ahead = logged;
+            }
+        }
+        let reconcile_to = if !ahead.is_empty() {
+            None
+        } else if head_height > consensus_head {
             // Guard against a firehose directory that does not belong to this
             // data directory. A legitimate power-loss rollback leaves the log
             // ahead by at most the fsync window plus a reorg (tens of blocks).
@@ -264,6 +351,7 @@ impl FirehoseWriter {
                 log,
                 head_height,
                 blocks_since_sync: 0,
+                ahead,
             }),
             blocks,
             block_index,
@@ -280,6 +368,17 @@ impl FirehoseWriter {
             .expect("firehose poisoned")
             .log
             .manage_history(control);
+    }
+
+    /// The block id the log holds at `height` above the chain head, when the
+    /// log was kept ahead of a head it agrees with (see `open`).
+    pub fn logged_ahead(&self, height: i64) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .expect("firehose poisoned")
+            .ahead
+            .get(&height)
+            .cloned()
     }
 
     pub fn prune_history_segment(&self, floor: i64) -> Result<bool, String> {
@@ -351,7 +450,18 @@ impl FirehoseWriter {
             .unwrap_or(0);
 
         if inner.head_height >= 0 {
+            if h <= inner.head_height
+                && inner.ahead.get(&h).map(Vec::as_slice) == Some(&block_id.as_bytes()[..])
+            {
+                // The log already holds exactly this block (see `open`).
+                return Ok(());
+            }
+            if h > inner.head_height {
+                inner.ahead.clear();
+            }
             if h <= inner.head_height {
+                // What the log held from here up is no longer this chain.
+                inner.ahead.split_off(&h);
                 // Reorg re-apply: consumers drop everything above the
                 // common ancestor, then re-consume.
                 self.append(
@@ -486,7 +596,15 @@ impl FirehoseWriter {
     /// sequence. Recovery can repeat the final append without duplication.
     pub(crate) fn align_assisted_head(&self,height:i64)->Result<(),IndexError>{
         let mut inner=self.inner.lock().expect("firehose poisoned");
+        // The log is ahead on this same chain (see `open`): nothing to align.
+        if let Some(logged) = inner.ahead.get(&height) {
+            let canonical = BlockIndexStore::new(self.block_index.clone()).get(height).ok();
+            if canonical.map(|id| id.as_bytes().to_vec()).as_ref() == Some(logged) {
+                return Ok(());
+            }
+        }
         if inner.head_height>height {
+            inner.ahead.split_off(&(height + 1));
             self.append(&mut inner,fh::entry::Event::Unwind(fh::Unwind{to_height:height}))?;
             inner.head_height=height;
             self.counters.unwinds.fetch_add(1,Ordering::Relaxed);
@@ -510,6 +628,10 @@ impl FirehoseWriter {
             return Err(IndexError::Corrupt("incomplete imported Firehose block".into()));
         }
         let mut inner = self.inner.lock().expect("firehose poisoned");
+        // The log is ahead on this same chain and already holds this block.
+        if inner.ahead.get(&apply.height) == Some(&apply.block_id) {
+            return Ok(());
+        }
         while inner.head_height >= 0 && inner.head_height+1 < apply.height {
             let next=inner.head_height+1;
             let repaired=self.derive_from_stores(next,apply.solidified_height)?
@@ -1302,8 +1424,13 @@ mod tests {
         assert_eq!(itxs[1].token_id, "1000001");
     }
 
+    /// The state was put back to an earlier block of the same chain (a
+    /// snapshot restored under the log, or a power loss): the log is ahead of
+    /// the chain head and records, at that head's height, the canonical block.
+    /// Consumers already hold what is above; nothing is unwound, and blocks
+    /// applied again with the recorded ids are not appended a second time.
     #[test]
-    fn log_ahead_of_consensus_unwinds_at_open() {
+    fn log_ahead_of_an_agreeing_chain_head_is_kept() {
         let rig = Rig::new("ahead");
         {
             let w = rig.open();
@@ -1311,19 +1438,106 @@ mod tests {
                 rig.apply(&w, h);
             }
         }
-        // Power loss: consensus recovered to height 3.
         DynamicPropertiesStore::new(rig.dyn_props.clone()).save_latest_block_header_number(3);
         let w = rig.open();
-        let entries = rig.entries();
-        assert_eq!(entries.len(), 6);
-        assert_eq!(
-            heights(&entries)[5],
-            ('U', 3),
-            "startup unwind to the recovered head"
-        );
-        // Re-applying 4 continues normally (no extra unwind).
+        assert_eq!(rig.entries().len(), 5, "no unwind at open");
+        // Start-up recovery repeats the head block, as an imported block or
+        // as an alignment to the head; the log already holds it.
+        let (_, head_id, _) = rig.make_block(3, 0);
+        w.import_apply(fh::BlockApplied {
+            height: 3,
+            block_id: head_id.as_bytes().to_vec(),
+            trx_balances_complete: true,
+            ..Default::default()
+        })
+        .unwrap();
+        w.align_assisted_head(3).unwrap();
+        w.on_block_applied(&rig.make_block(3, 0).0, &head_id, &rig.make_block(3, 0).2)
+            .unwrap();
+        assert_eq!(rig.entries().len(), 5, "the head block again adds nothing");
         rig.apply(&w, 4);
-        assert_eq!(heights(&rig.entries())[6], ('A', 4));
+        rig.apply(&w, 5);
+        assert_eq!(rig.entries().len(), 5, "the same blocks again add nothing");
+        assert_eq!(w.counters().unwinds.load(Ordering::Relaxed), 0);
+        rig.apply(&w, 6);
+        assert_eq!(
+            heights(&rig.entries()),
+            vec![('A', 1), ('A', 2), ('A', 3), ('A', 4), ('A', 5), ('A', 6)]
+        );
+    }
+
+    /// As above across a restart in the middle, and far beyond the distance
+    /// at which a log that does NOT agree with the chain is refused.
+    #[test]
+    fn log_far_ahead_of_an_agreeing_chain_head_is_kept_across_restarts() {
+        let rig = Rig::new("far-ahead");
+        const TOP: i64 = 10_040;
+        {
+            let w = rig.open();
+            for h in 1..=TOP {
+                rig.apply(&w, h);
+            }
+        }
+        let dp = DynamicPropertiesStore::new(rig.dyn_props.clone());
+        dp.save_latest_block_header_number(10);
+        {
+            let w = rig.open();
+            for h in 11..=20 {
+                rig.apply(&w, h);
+            }
+        }
+        // `persist` keeps the highest head it has seen; put it where the
+        // re-execution stopped.
+        dp.save_latest_block_header_number(20);
+        let w = rig.open();
+        for h in 21..=TOP + 1 {
+            rig.apply(&w, h);
+        }
+        assert_eq!(w.counters().unwinds.load(Ordering::Relaxed), 0);
+        let reader = tron_index::FirehoseLogReader::new(rig.dir.clone());
+        let all = reader.read_from(1, usize::MAX).unwrap();
+        assert_eq!(all.len() as i64, TOP + 1, "one entry per height, none twice");
+    }
+
+    /// A block applied again that is NOT the one the kept log recorded makes
+    /// the log unwind there, like any reorg.
+    #[test]
+    fn a_different_block_under_a_kept_log_unwinds_it() {
+        let rig = Rig::new("ahead-fork");
+        {
+            let w = rig.open();
+            for h in 1..=6 {
+                rig.apply(&w, h);
+            }
+        }
+        DynamicPropertiesStore::new(rig.dyn_props.clone()).save_latest_block_header_number(3);
+        let w = rig.open();
+        rig.apply(&w, 4);
+        let (b5, id5, ret5) = rig.make_block(5, 1);
+        rig.persist(&b5, &id5, &ret5);
+        w.on_block_applied(&b5, &id5, &ret5).unwrap();
+        // 6 on the new branch is an ordinary append: nothing of the old log
+        // is trusted above the unwind.
+        let (b6, id6, ret6) = rig.make_block(6, 1);
+        rig.persist(&b6, &id6, &ret6);
+        w.on_block_applied(&b6, &id6, &ret6).unwrap();
+        let entries = rig.entries();
+        assert_eq!(
+            heights(&entries),
+            vec![
+                ('A', 1),
+                ('A', 2),
+                ('A', 3),
+                ('A', 4),
+                ('A', 5),
+                ('A', 6),
+                ('U', 4),
+                ('A', 5),
+                ('A', 6)
+            ]
+        );
+        let Some(fh::entry::Event::Apply(a)) = &entries[7].event else { panic!() };
+        assert_eq!(a.block_id, id5.as_bytes().to_vec());
     }
 
     /// A log AHEAD of the recovered consensus head must unwind to the

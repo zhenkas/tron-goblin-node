@@ -546,6 +546,22 @@ impl TronDatabaseExt for TronDatabase {
     fn tron_record_created_contract(&mut self, address: Address, creator: Address, is_create2: bool) {
         self.pending_created_contracts
             .insert(address, (creator, is_create2));
+        // java `createContractImpl` asks its in-flight Repository whether an
+        // account is already there; the store answers for everything except a
+        // same-transaction value transfer (`tron_note_created_onto_funded`).
+        if self.tron_account_exists(address) {
+            self.created_onto_existing.insert(address);
+        } else {
+            self.created_onto_existing.remove(&address);
+        }
+    }
+
+    fn tron_note_created_onto_funded(&mut self, address: Address) {
+        self.created_onto_existing.insert(address);
+    }
+
+    fn tron_note_in_flight_balance(&mut self, address: Address, balance: i64) {
+        self.in_flight_balance = Some((address, balance));
     }
 
     fn tron_freeze_expire_time(
@@ -774,7 +790,7 @@ impl TronDatabaseExt for TronDatabase {
 
         // The burn account inherits on a self-target destroy.
         let inheritor_t = if self_target {
-            tron_crypto::address::Address::from_raw(BLACKHOLE_ADDRESS)
+            tron_crypto::address::Address::from_raw(tron_types::blackhole_address())
         } else {
             obtainer_t
         };
@@ -791,12 +807,13 @@ impl TronDatabaseExt for TronDatabase {
                 self.snapshot_delegation_rows(&delegation, &owner_t);
                 // `VoteRewardUtil.withdrawReward` — gated on ALLOW_TVM_VOTE
                 // (the enclosing `allow_vote` already enforces it).
-                let _ = crate::reward::withdraw_reward_tvm(
+                let _ = crate::reward::withdraw_reward_tvm_in_flight(
                     &owner_t,
                     &self.accounts,
                     &delegation,
                     &dyn_props,
                     self.reward_vi.as_deref(),
+                    Some(owner_balance),
                 );
                 // Re-read: the settle may have grown the allowance.
                 if let Ok(Some(acc)) = self.accounts.get(&owner_t) {
@@ -804,12 +821,13 @@ impl TronDatabaseExt for TronDatabase {
                 } else if owner_created_locally {
                     // Created this tx, so only java's in-flight Repository
                     // holds it; java settles it all the same.
-                    let _ = crate::reward::settle_reward_tvm(
+                    let _ = crate::reward::settle_reward_tvm_in_flight(
                         &owner_t,
                         &mut owner_account,
                         &delegation,
                         &dyn_props,
                         self.reward_vi.as_deref(),
+                        Some(owner_balance),
                     );
                 }
             }
@@ -847,7 +865,7 @@ impl TronDatabaseExt for TronDatabase {
                 self.pending_balance_deltas.push((owner, allowance));
             }
             owner_account.allowance = 0;
-            owner_account.latest_withdraw_time = (now_ms / 1000) * 1000;
+            owner_account.latest_withdraw_time = self.program_timestamp_ms(now_ms);
         }
 
         // Make sure the inheritor exists on chain (java
@@ -1450,12 +1468,13 @@ impl TronDatabaseExt for TronDatabase {
             if let Some(delegation) = self.delegation.clone() {
                 self.snapshot_account(&owner);
                 self.snapshot_delegation_rows(&delegation, &owner);
-                crate::reward::withdraw_reward_tvm(
+                crate::reward::withdraw_reward_tvm_in_flight(
                     &owner,
                     &self.accounts,
                     &delegation,
                     &dyn_props,
                     self.reward_vi.as_deref(),
+                    self.in_flight_balance_of(&caller),
                 )
                 .expect("db error in TronDatabaseExt::tron_unfreeze settling rewards");
                 if let Ok(Some(settled)) = self.accounts.get(&owner) {
@@ -1588,12 +1607,13 @@ impl TronDatabaseExt for TronDatabase {
                     // so a frame revert reverses it too.
                     self.snapshot_account(&owner);
                     self.snapshot_delegation_rows(&delegation, &owner);
-                    crate::reward::withdraw_reward_tvm(
+                    crate::reward::withdraw_reward_tvm_in_flight(
                         &owner,
                         &self.accounts,
                         &delegation,
                         &dyn_props,
                         self.reward_vi.as_deref(),
+                        self.in_flight_balance_of(&caller),
                     )
                     .expect("db error in TronDatabaseExt::tron_unfreeze settling rewards");
                 }
@@ -1740,7 +1760,7 @@ impl TronDatabaseExt for TronDatabase {
             // store, so a frame revert reverses the settle write too.
             self.snapshot_account(&owner);
             self.snapshot_delegation_rows(&delegation, &owner);
-            crate::reward::withdraw_reward_tvm(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref())
+            crate::reward::withdraw_reward_tvm_in_flight(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref(), self.in_flight_balance_of(&caller))
                 .expect("db error in TronDatabaseExt::tron_vote_witness settling rewards");
         }
         let Ok(Some(mut owner_account)) = self.accounts.get(&owner) else {
@@ -1796,7 +1816,7 @@ impl TronDatabaseExt for TronDatabase {
         // fails before any settle/drain. Return 0 (failure) without mutating,
         // matching java; the handler comment below notes this is the opcode's
         // only validate gate.
-        if tron_types::mainnet_witnesses()
+        if tron_types::genesis_witnesses()
             .iter()
             .any(|w| &w.address == owner.as_bytes())
         {
@@ -1813,7 +1833,7 @@ impl TronDatabaseExt for TronDatabase {
             // Snapshot before the settle writes `allowance` to the store.
             self.snapshot_account(&owner);
             self.snapshot_delegation_rows(&delegation, &owner);
-            crate::reward::withdraw_reward_tvm(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref())
+            crate::reward::withdraw_reward_tvm_in_flight(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref(), self.in_flight_balance_of(&caller))
                 .expect("db error in TronDatabaseExt::tron_withdraw_reward settling rewards");
         }
         let mut account = match self.accounts.get(&owner) {
@@ -1828,14 +1848,17 @@ impl TronDatabaseExt for TronDatabase {
                     ..Default::default()
                 };
                 if let Some(delegation) = self.delegation.clone() {
-                    crate::reward::settle_reward_tvm(&owner, &mut account, &delegation, &dyn_props, self.reward_vi.as_deref())
+                    crate::reward::settle_reward_tvm_in_flight(&owner, &mut account, &delegation, &dyn_props, self.reward_vi.as_deref(), self.in_flight_balance_of(&caller))
                         .expect("db error in TronDatabaseExt::tron_withdraw_reward settling rewards");
                 }
                 account
             }
             _ => return 0,
         };
-        let now = dyn_props.latest_block_header_timestamp().unwrap_or(0);
+        // java `WithdrawRewardProcessor`: `setLatestWithdrawTime(param.getNowInMs())`,
+        // where `Program.withdrawReward` sets `nowInMs = getTimestamp() * 1000`.
+        let now = self
+            .program_timestamp_ms(dyn_props.latest_block_header_timestamp().unwrap_or(0));
         // java: `if (allowance <= 0) return 0;` AFTER the settle, leaving
         // the account untouched.
         let allowance = account.allowance;
@@ -2026,7 +2049,7 @@ impl TronDatabaseExt for TronDatabase {
             // Snapshot before the settle writes `allowance` to the store.
             self.snapshot_account(&owner);
             self.snapshot_delegation_rows(&delegation, &owner);
-            crate::reward::withdraw_reward_tvm(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref())
+            crate::reward::withdraw_reward_tvm_in_flight(&owner, &self.accounts, &delegation, &dyn_props, self.reward_vi.as_deref(), self.in_flight_balance_of(&caller))
                 .expect(
                     "db error in TronDatabaseExt::tron_unfreeze_balance_v2 settling rewards",
                 );
@@ -2704,14 +2727,6 @@ fn java_vote_map_order(entries: Vec<(TronAddress, i64)>) -> Vec<(TronAddress, i6
     debug_assert!(taken.iter().all(|&t| t), "every vote placed in a bucket");
     ordered
 }
-
-/// Mainnet burn account ("Blackhole",
-/// `TLsV52sRDL79HXGGm9yzwKibb6BeruhUzy`) -- the self-target suicide
-/// inheritor, java-tron `Repository.getBlackHoleAddress()`.
-const BLACKHOLE_ADDRESS: [u8; 21] = [
-    0x41, 0x77, 0x94, 0x4d, 0x19, 0xc0, 0x52, 0xb7, 0x3e, 0xe2, 0x28, 0x68, 0x23, 0xaa, 0x83,
-    0xf8, 0x13, 0x8c, 0xb7, 0x03, 0x2f,
-];
 
 const FROZEN_PERIOD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 

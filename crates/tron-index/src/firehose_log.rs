@@ -204,6 +204,22 @@ impl FirehoseLogReader {
     pub fn segment_starts(&self) -> Result<Vec<u64>, IndexError> {
         Ok(list_segments(&self.dir)?.into_iter().map(|(s, _)| s).collect())
     }
+    /// Visit every entry of the segment that starts at `first_seq`, in order,
+    /// holding one payload at a time. Padding frames are skipped.
+    pub fn scan_segment(
+        &self,
+        first_seq: u64,
+        mut visit: impl FnMut(u64, &[u8]),
+    ) -> Result<(), IndexError> {
+        let path = segment_path(&self.dir, first_seq);
+        scan_segment_from(&path, (first_seq, 8), u64::MAX, |seq, payload| {
+            if !payload.is_empty() {
+                visit(seq, &payload);
+            }
+            true
+        })?;
+        Ok(())
+    }
     /// Oldest seq still retained, if any entries exist.
     pub fn oldest_seq(&self) -> Result<Option<u64>, IndexError> {
         Ok(list_segments(&self.dir)?.first().map(|(s, _)| *s))

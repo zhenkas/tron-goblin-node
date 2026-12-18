@@ -180,6 +180,7 @@ fn transfer_asset_tx(amount: i64, nonce: i64) -> Transaction {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &ALICE_PRIV).expect("sign");
     tx
@@ -201,6 +202,7 @@ fn block(number: i64, transactions: Vec<Transaction>) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");

@@ -138,6 +138,13 @@ impl P2pRateLimiter {
         }
     }
 
+    /// How long until `ty` has a permit: zero when one is available now,
+    /// `None` when `ty` is not limited. Takes nothing from the bucket.
+    pub fn time_to_permit(&self, ty: u8) -> Option<Duration> {
+        let mut g = self.inner.lock().unwrap();
+        g.buckets.get_mut(&ty).map(Bucket::time_to_permit)
+    }
+
     /// Blocking acquire — sleeps until a permit is available. Should
     /// be called from non-async contexts only; tokio callers should
     /// use [`try_acquire`] in a loop with their own scheduling.

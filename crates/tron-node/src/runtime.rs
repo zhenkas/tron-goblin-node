@@ -197,11 +197,21 @@ pub async fn run(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), Run
     result
 }
 
-async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), RunError> {
+async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), RunError> {
     #[cfg(not(feature = "private-network"))]
     if config.private_network.is_some() || config.data_dir.join("private-profile.json").exists() {
         return Err(RunError::Configuration("private profile requires dedicated private-network binary".into()));
     }
+    // The chain is fixed for the life of the process, before anything reads
+    // a fork table or a genesis account.
+    #[cfg(any(feature = "private-network", feature = "devnet-fast"))]
+    if config.chain != crate::config::ChainName::Mainnet {
+        return Err(RunError::Configuration(
+            "a private profile has its own genesis; `chain` must stay unset".into(),
+        ));
+    }
+    tron_types::set_chain(config.chain.chain());
+    config.apply_chain_defaults();
     #[cfg(feature = "private-network")]
     let private_profile = crate::private_network::validate_config(&config)
         .map_err(|e| RunError::Configuration(e.to_string()))?;
@@ -378,6 +388,21 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
     crate::private_network::verify_ledger(&config, &stores)
         .map_err(|e| RunError::Configuration(e.to_string()))?;
 
+    // A data directory belongs to one chain. Running it under another chain's
+    // rules would apply the wrong fork table to it, so refuse before any write.
+    #[cfg(not(any(feature = "private-network", feature = "devnet-fast")))]
+    if let Ok(stored) = tron_chainbase::BlockIndexStore::new(stores.block_index.clone()).get(0) {
+        let expected = tron_types::genesis_block_id(&config.chain.chain().genesis_inputs());
+        if stored != expected {
+            return Err(RunError::Configuration(format!(
+                "the data directory holds a chain with genesis {}, but `chain` is `{}` (genesis {})",
+                hex_encode(stored.as_bytes()),
+                config.chain.chain().name(),
+                hex_encode(expected.as_bytes()),
+            )));
+        }
+    }
+
     // Data directories synced before the fork statistics existed get them
     // seeded from the recent headers (a converted java snapshot has them).
     crate::fork_stats::backfill_if_missing(&stores);
@@ -386,6 +411,14 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
     // dyn-props head is missing, write the mainnet genesis +
     // committee initial values.
     if !chain_initialized(&stores) {
+        if config.chain != crate::config::ChainName::Mainnet {
+            // The committee values a from-genesis run starts with are
+            // mainnet's; another chain is entered through its snapshot.
+            return Err(RunError::Configuration(format!(
+                "the data directory is empty: chain `{}` starts from an imported snapshot",
+                config.chain.chain().name()
+            )));
+        }
         initialize_genesis(&stores)?;
         // Seed governance proposal flags from the resolved
         // `CommitteeConfig`. java-tron treats these as the **initial**
@@ -418,7 +451,7 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         let cycle = dp.current_cycle_number();
         let schema = dp.schema_version().unwrap_or(0);
         let t = rocksdb_tuning();
-        let genesis = tron_types::genesis_block_id(&tron_types::mainnet_inputs()).0;
+        let genesis = tron_types::genesis_block_id(&config.chain.chain().genesis_inputs()).0;
 
         // Local formatting helpers (only the summary uses them).
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
@@ -461,8 +494,9 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         // Genesis tail (last 4 bytes) is the meaningful fingerprint — paired
         // with the p2p net id it pins exactly which chain/fork this data-dir is.
         info!(
-            "🧱 chain: TRON mainnet · p2p net {} · genesis {}",
-            tron_net::MAINNET_P2P_VERSION,
+            "🧱 chain: TRON {} · p2p net {} · genesis {}",
+            config.chain.chain().name(),
+            config.chain.p2p_version(),
             fp(&genesis[..]),
         );
         info!(
@@ -674,7 +708,7 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         });
     }
 
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut handles = Tasks::default();
 
     // === Metrics server (Prometheus /metrics) ===
     if !config.metrics.disabled {
@@ -895,16 +929,20 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         let ack_shutdown = shutdown.clone();
         let mut sd = ack_shutdown.subscribe();
         handles.push(tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    if !ack_shutdown.is_shutdown() {
-                        let _ = sd.recv().await;
+            // Dropped at shutdown: open connections are not waited for.
+            let stop = async move {
+                if !ack_shutdown.is_shutdown() {
+                    let _ = sd.recv().await;
+                }
+            };
+            tokio::select! {
+                r = axum::serve(listener, app) => {
+                    if let Err(e) = r {
+                        error!(error = %e, "history status listener exited");
+                        crate::critical_notifications::required_subsystem_failure("node_history_ack_failed", &e);
                     }
-                })
-                .await
-            {
-                error!(error = %e, "history status listener exited");
-                    crate::critical_notifications::required_subsystem_failure("node_history_ack_failed", &e);
+                }
+                _ = stop => {}
             }
         }));
         handles.push(tokio::spawn(crate::history_pruning::run(
@@ -953,11 +991,12 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
                 m.set_processing_metrics(format!("{}{}",a.processing.prometheus(a.is_assisted()),a.cluster_prometheus()));
             }
         }));
-        handles.extend(
-            crate::assisted_sync::start(assist.clone(), shutdown.clone())
-                .await
-                .map_err(RunError::Configuration)?,
-        );
+        for task in crate::assisted_sync::start(assist.clone(), shutdown.clone())
+            .await
+            .map_err(RunError::Configuration)?
+        {
+            handles.push(task);
+        }
     }
 
     // Spawn the dedicated state-commitment builder task. It takes ownership of
@@ -1345,21 +1384,24 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         );
         let lite_gate_for_grpc = lite_gate_enabled;
         handles.push(tokio::spawn(async move {
-            let shutdown_fut = async move {
-                let _ = sd.recv().await;
-            };
-            if let Err(e) = tron_grpc::start_server_with_limits_and_gates(
+            // Dropped at shutdown: open streams (a log follower never ends
+            // its own) are not waited for.
+            let server = tron_grpc::start_server_with_limits_and_gates(
                 grpc_state,
                 addr,
-                shutdown_fut,
+                std::future::pending::<()>(),
                 grpc_limits,
                 grpc_global,
                 lite_gate_for_grpc,
-            )
-            .await
-            {
-                error!(error = %e, "gRPC server exited");
-                    crate::critical_notifications::required_subsystem_failure("node_grpc_failed", &e);
+            );
+            tokio::select! {
+                r = server => {
+                    if let Err(e) = r {
+                        error!(error = %e, "gRPC server exited");
+                        crate::critical_notifications::required_subsystem_failure("node_grpc_failed", &e);
+                    }
+                }
+                _ = sd.recv() => {}
             }
         }));
     }
@@ -1438,19 +1480,21 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
         );
         let lite_gate_for_http = lite_gate_enabled;
         handles.push(tokio::spawn(async move {
-            let shutdown_fut = async move {
-                let _ = sd.recv().await;
-            };
             let app = tron_rpc::http_rest::router_with_limits(http_state, http_limits, http_global);
             let app = tron_rpc::lite_gate::layer(app, lite_gate_for_http);
             let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_fut);
-            if let Err(e) = server.await {
-                error!(error = %e, "HTTP REST server exited");
-                    crate::critical_notifications::required_subsystem_failure("node_http_failed", &e);
+            );
+            // Dropped at shutdown: idle keep-alive connections are not waited for.
+            tokio::select! {
+                r = server => {
+                    if let Err(e) = r {
+                        error!(error = %e, "HTTP REST server exited");
+                        crate::critical_notifications::required_subsystem_failure("node_http_failed", &e);
+                    }
+                }
+                _ = sd.recv() => {}
             }
         }));
     }
@@ -1736,7 +1780,7 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
                 .parse()
                 .unwrap();
         #[cfg(not(feature = "private-network"))]
-        let network_id = tron_net::MAINNET_P2P_VERSION;
+        let network_id = config.chain.p2p_version();
         #[cfg(feature = "private-network")]
         let network_id = private_profile.p2p_network_id;
         let kad_seed_count = seed_socks.len();
@@ -2110,12 +2154,13 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
                         tron_chainbase::BlockIndexStore::new(stores.block_index.clone())
                             .get(0)
                             .unwrap_or_else(|_| {
-                                tron_types::genesis_block_id(&tron_types::mainnet_inputs())
+                                tron_types::genesis_block_id(&config.chain.chain().genesis_inputs())
                             }),
                         config.p2p.advertise_port,
                         Some(metrics.clone()),
                         config.p2p.max_peers,
                     )
+                    .with_network_id(config.chain.p2p_version())
                     .with_inbound_budget(inbound_budget.clone())
                     .with_advertise_host(config.p2p.advertise_host()),
                 );
@@ -2298,14 +2343,19 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
                     }
                 }
             }));
+            // The service itself ends only when it next finds its channel
+            // closed, up to a tick (60 s) later: this was the task every stop
+            // waited the whole guard for. It holds no state to finish.
+            let mut sd_resilience_run = shutdown.subscribe();
             handles.push(tokio::spawn(async move {
-                resilience
-                    .run_with_block_clock(
+                tokio::select! {
+                    _ = resilience.run_with_block_clock(
                         move || registry_for_peers_fn.snapshot(),
                         move || registry_for_block_clock.last_block_ms(),
                         decisions_tx,
-                    )
-                    .await;
+                    ) => {}
+                    _ = sd_resilience_run.recv() => {}
+                }
             }));
         }
         // Peer connectivity model (java-tron-like). Explicitly-configured
@@ -2476,6 +2526,7 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
             let event_bus_for_peer = event_bus.clone();
             let inbound_budget_for_peer = inbound_budget.clone();
             let advertise_host_for_peer = config.p2p.advertise_host().to_string();
+            let chain_network_id = config.chain.p2p_version();
             #[cfg(feature = "private-network")]
             let private_network_id = private_profile.p2p_network_id;
             #[cfg(feature = "private-network")]
@@ -2486,6 +2537,7 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
                     .with_metrics(metrics_for_peer)
                     .with_mempool(mempool_for_peer)
                     .with_undo_store(undo_for_peer)
+                    .with_network_id(chain_network_id)
                     .with_inbound_budget(inbound_budget_for_peer)
                     .with_advertise_host(&advertise_host_for_peer)
                     .with_peer_state(peer_state_for_peer)
@@ -2625,15 +2677,14 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
     if !shutdown.is_shutdown() {
         let _ = sd.recv().await;
     }
-    info!("👋 shutdown observed; waiting up to 3s for subsystems to drain");
+    info!("👋 shutdown observed; stopping subsystems");
 
-    // Give subsystems a grace window to drain gracefully, then force-abort
-    // any stragglers. Most tasks observe the shutdown broadcast and return
-    // within ~1s, but a server doing a graceful HTTP/gRPC shutdown can sit
-    // waiting on an idle keep-alive connection from a monitoring client
-    // (Prometheus scraping :9090, a wallet polling :8090) until that client
-    // disconnects. Aborting the stragglers — rather than waiting out the
-    // runtime's own shutdown timeout — keeps Ctrl-C/SIGTERM snappy.
+    // Every task observes the shutdown broadcast and returns at once: the
+    // servers drop their listeners and connections without waiting for
+    // clients to leave, the periodic tasks leave their loops. The only thing
+    // waited for is a block already being applied (`hold_apply_for_exit`).
+    // The window below is a guard, not a pause: a task still running at its
+    // end is named in the log and aborted.
     //
     // Aborting is safe for everything in the straggler set. The tasks that
     // write durable state — the sync drivers (block apply) and the SR
@@ -2648,20 +2699,142 @@ async fn run_inner(config: NodeConfig, shutdown: ShutdownSignal) -> Result<(), R
     // straggler candidates are network servers and periodic samplers with no
     // durable mid-operation state. The peer_state flusher is shutdown-driven
     // and also exits inside the grace window.
-    let abort_handles: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
-    let drain = tokio::time::timeout(Duration::from_secs(3), async {
-        for h in handles {
-            let _ = h.await;
-        }
-    });
-    if drain.await.is_err() {
-        warn!("subsystems did not drain in 3s; aborting stragglers");
-        for ah in &abort_handles {
-            ah.abort();
-        }
+    let stopping = std::time::Instant::now();
+    let late = handles.stop_within(STOP_GUARD).await;
+    if late.is_empty() {
+        info!(
+            elapsed_ms = stopping.elapsed().as_millis() as u64,
+            "subsystems stopped"
+        );
+    } else {
+        warn!(
+            spawned_at_lines = ?late,
+            "subsystems still running {}s after shutdown; aborted",
+            STOP_GUARD.as_secs()
+        );
     }
+    hold_apply_for_exit(leadership).await;
     info!("💀 bye");
     Ok(())
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    /// Tasks that return on their own are waited for and cost no time; one
+    /// that ignores the stop is aborted at the guard and named by its line.
+    #[tokio::test]
+    async fn a_task_that_ignores_the_stop_is_named_and_aborted() {
+        let mut tasks = Tasks::default();
+        tasks.push(tokio::spawn(async {}));
+        tasks.push(tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }));
+        let began = tokio::time::Instant::now();
+        assert!(tasks.stop_within(STOP_GUARD).await.is_empty());
+        assert!(began.elapsed() < Duration::from_secs(1));
+
+        let mut tasks = Tasks::default();
+        tasks.push(tokio::spawn(async {}));
+        let stuck_line = line!() + 1;
+        tasks.push(tokio::spawn(std::future::pending::<()>()));
+        tasks.push(tokio::spawn(async {}));
+        assert_eq!(
+            tasks.stop_within(Duration::from_millis(200)).await,
+            vec![stuck_line]
+        );
+    }
+
+    /// Shutdown returns only after the block in flight has finished, and no
+    /// other can start afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exit_waits_for_the_block_in_flight_and_admits_no_other() {
+        let leadership = Arc::new(crate::sync::SyncLeadership::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let applier = {
+            let (leadership, finished) = (leadership.clone(), finished.clone());
+            std::thread::spawn(move || {
+                let _apply = leadership.lock_apply();
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        started_rx.recv().unwrap();
+        assert!(hold_apply_for_exit(leadership.clone()).await);
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        applier.join().unwrap();
+        let (next_tx, next_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _apply = leadership.lock_apply();
+            let _ = next_tx.send(());
+        });
+        assert!(next_rx.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+}
+
+/// How long a task may ignore the shutdown broadcast before it is aborted.
+const STOP_GUARD: Duration = Duration::from_secs(3);
+
+/// The node's background tasks, each remembered by the source line that
+/// spawned it, so that one that does not stop can be named.
+#[derive(Default)]
+struct Tasks(Vec<(u32, tokio::task::JoinHandle<()>)>);
+
+impl Tasks {
+    #[track_caller]
+    fn push(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.push((std::panic::Location::caller().line(), task));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Wait for every task to return, at most `guard`; abort the ones still
+    /// running then and return the lines that spawned them.
+    async fn stop_within(self, guard: Duration) -> Vec<u32> {
+        let deadline = tokio::time::Instant::now() + guard;
+        let mut late = Vec::new();
+        for (line, mut task) in self.0 {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                task.abort();
+                late.push(line);
+            }
+        }
+        late
+    }
+}
+
+/// How long a block being applied at shutdown is waited for.
+const APPLY_SETTLE_AT_EXIT: Duration = Duration::from_secs(60);
+
+/// A block being applied is a synchronous region that no task abort reaches;
+/// it holds the apply lock from its first write to its last hook. Take that
+/// lock and keep it for the rest of the process: the block in flight has
+/// finished by then and no other starts while the stores are being closed.
+async fn hold_apply_for_exit(leadership: Arc<crate::sync::SyncLeadership>) -> bool {
+    let held = tokio::task::spawn_blocking(move || {
+        let leadership: &'static Arc<crate::sync::SyncLeadership> = Box::leak(Box::new(leadership));
+        std::mem::forget(leadership.lock_apply());
+    });
+    match tokio::time::timeout(APPLY_SETTLE_AT_EXIT, held).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!(error = %e, "apply lock not taken at exit");
+            false
+        }
+        Err(_) => {
+            warn!(
+                "a block is still being applied {}s after shutdown; exiting anyway \
+                 (its writes repair from the checkpoint at the next start)",
+                APPLY_SETTLE_AT_EXIT.as_secs()
+            );
+            false
+        }
+    }
 }
 
 // `sync_supervisor` was replaced by `crate::sync::SyncDriver`, which
@@ -3437,7 +3610,7 @@ async fn run_commitment_builder(
 /// missed signal costs nothing, the stores are the queue), and emit
 /// the count-gated progress line while a gap is being closed.
 fn spawn_index_follower(
-    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    handles: &mut Tasks,
     engine: Arc<tron_index::IndexEngine>,
     notify: Arc<tokio::sync::Notify>,
     shutdown: ShutdownSignal,

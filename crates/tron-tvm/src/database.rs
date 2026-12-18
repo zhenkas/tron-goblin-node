@@ -132,6 +132,10 @@ pub struct TronDatabase {
     /// (`0x41 || sha3omit12(rootTxId || nonce_be8)`). Zero on read-only setups
     /// that never deploy (eth_call), where it is unused.
     pub(crate) root_tx_id: [u8; 32],
+    /// Timestamp (ms) of the block this transaction executes in — java's
+    /// `Program.getTimestamp()` is this value in seconds. `None` on setups
+    /// that never run a state-changing opcode bridge.
+    pub(crate) block_timestamp_ms: Option<i64>,
     /// java-tron's per-tx internal-transaction nonce counter
     /// (`Program.nonce`). Starts at 0; the frame layer post-increments it on
     /// every nested CALL (non-precompile) / CREATE / CREATE2 (and, via the
@@ -155,6 +159,17 @@ pub struct TronDatabase {
     /// commit, so its entry — though still present here — is simply ignored
     /// (commit only acts on addresses that show up in the committed change set).
     pub(crate) pending_created_contracts: HashMap<EvmAddress, (EvmAddress, bool)>,
+    /// The recorded deploys whose address already held an account when the
+    /// create began — in the store, or made by a value transfer earlier in the
+    /// same transaction. java `createContractImpl` keeps such an account and
+    /// only retypes it; every other deploy gets a fresh
+    /// `createAccount(addr, "CreatedByContract", Contract)`.
+    pub(crate) created_onto_existing: std::collections::HashSet<EvmAddress>,
+    /// The journal's TRX balance for the account a staking / voting / reward
+    /// bridge is about to run for, handed over just before the call. Used
+    /// where java records the in-flight account (the reward settle's account
+    /// snapshot).
+    pub(crate) in_flight_balance: Option<(EvmAddress, i64)>,
     /// Top-level `CreateSmartContract` deploy address + the version its init
     /// frame executes as. java-tron forces a brand-new CREATE to version 1
     /// (`VMActuator.java:325,415`) under `ALLOW_TVM_COMPATIBLE_EVM`; because
@@ -208,9 +223,12 @@ impl TronDatabase {
             last_balance_delta: None,
             version_cache: RefCell::new(HashMap::new()),
             root_tx_id: [0u8; 32],
+            block_timestamp_ms: None,
             create_nonce: 0,
             staking_journal: None,
             pending_created_contracts: HashMap::new(),
+            created_onto_existing: std::collections::HashSet::new(),
+            in_flight_balance: None,
             top_level_deploy_version: None,
             fork_4_8_2_2: false,
             optimize_tvm_storage: false,
@@ -262,6 +280,30 @@ impl TronDatabase {
     pub fn with_root_tx_id(mut self, tx_id: [u8; 32]) -> Self {
         self.root_tx_id = tx_id;
         self
+    }
+
+    /// Set the timestamp of the block being executed (see the field).
+    pub fn with_block_timestamp_ms(mut self, timestamp_ms: i64) -> Self {
+        self.block_timestamp_ms = Some(timestamp_ms);
+        self
+    }
+
+    /// The journal balance handed over for `address` before the running
+    /// bridge call, if it was (see `in_flight_balance`).
+    pub(crate) fn in_flight_balance_of(&self, address: &EvmAddress) -> Option<i64> {
+        self.in_flight_balance
+            .filter(|(noted, _)| noted == address)
+            .map(|(_, balance)| balance)
+    }
+
+    /// java `getTimestamp().longValue() * 1000`: the executing block's
+    /// timestamp cut to whole seconds, as the reward withdrawal of the
+    /// WITHDRAWREWARD opcode and of SELFDESTRUCT stamps it into
+    /// `latest_withdraw_time`. It is the block being applied, not the stored
+    /// head, which is still the previous block while a block executes. Falls
+    /// back to `head_ms` when no block was given.
+    pub(crate) fn program_timestamp_ms(&self, head_ms: i64) -> i64 {
+        (self.block_timestamp_ms.unwrap_or(head_ms) / 1000) * 1000
     }
 
     /// Advance the per-tx internal-transaction nonce counter by one — call once
@@ -605,8 +647,12 @@ impl DatabaseCommit for TronDatabase {
             // Self-destructed accounts disappear from the AccountStore;
             // their storage rows are intentionally left in place (matches
             // java-tron's behavior — historical state isn't garbage-
-            // collected on selfdestruct).
+            // collected on selfdestruct). That includes the rows this very
+            // transaction wrote before the contract destroyed itself: java
+            // commits its storage cache (`commitStorageCache`) regardless and
+            // only removes the account, code, contract and abi afterwards.
             if account.is_selfdestructed() {
+                self.commit_storage(&address, &tron_addr, &account.storage);
                 // java-tron `TransactionTrace.deleteContract`: a destroyed
                 // contract loses its account, code, SmartContract AND abi
                 // rows (storage rows stay -- never GC'd, see above). Without
@@ -649,6 +695,7 @@ impl DatabaseCommit for TronDatabase {
             // default owner+active[id=2] permission to a freshly-created
             // *normal* (non-contract) account when multisig is enabled.
             let is_new_account = existing.is_none();
+            let stored_account = existing.clone();
             let mut tron_account = existing.unwrap_or_else(|| tron_proto::Account {
                 address: tron_addr.as_bytes().to_vec(),
                 ..Default::default()
@@ -663,13 +710,33 @@ impl DatabaseCommit for TronDatabase {
             // `createAccount(addr, name, Contract)` — type, name and address
             // only, no create_time (`AccountCapsule(address, accountName,
             // accountType)`).
-            let created_contract = self.pending_created_contracts.get(&address).copied();
-            if is_new_account && created_contract.is_none() {
+            //
+            // A recorded create counts only while the journal still marks the
+            // account created: a create that reverted leaves its record behind,
+            // and the address may afterwards receive value as a plain account.
+            let created_contract = self
+                .pending_created_contracts
+                .get(&address)
+                .copied()
+                .filter(|_| account.is_created());
+            // The deploy landed on an account that was already there (java
+            // `createContractImpl`: `getAccount(newAddress) != null`). With no
+            // store row that account is the one a value transfer earlier in
+            // this transaction created — a normal account, stamped and given
+            // its default permissions like any other.
+            let onto_existing =
+                created_contract.is_some() && self.created_onto_existing.contains(&address);
+            if is_new_account && (created_contract.is_none() || onto_existing) {
                 tron_account.create_time = self
                     .dyn_props
                     .as_ref()
                     .and_then(|d| d.latest_block_header_timestamp())
                     .unwrap_or(0);
+                if onto_existing {
+                    if let Some(dyn_props) = &self.dyn_props {
+                        tron_chainbase::apply_default_account_permissions(&mut tron_account, dyn_props);
+                    }
+                }
             }
 
             // TRON fork: if a nested CREATE/CREATE2 deployed this address (and
@@ -685,8 +752,20 @@ impl DatabaseCommit for TronDatabase {
                 let in_flight_contract = tron_account.r#type
                     == tron_proto::AccountType::Contract as i32
                     && tron_account.account_name == b"CreatedByContract";
-                if is_new_account {
+                if !onto_existing {
+                    // java built this account with `createAccount(addr,
+                    // "CreatedByContract", Contract)` when the create began.
+                    // A row a store-direct path wrote for it since (a TRC-10
+                    // transfer to the contract under construction) was made
+                    // without knowing that, as a normal account: take the
+                    // normal-account stamp off again.
                     tron_account.account_name = b"CreatedByContract".to_vec();
+                    if !is_new_account && !in_flight_contract {
+                        tron_account.create_time = 0;
+                        tron_account.owner_permission = None;
+                        tron_account.witness_permission = None;
+                        tron_account.active_permission.clear();
+                    }
                 } else if !in_flight_contract {
                     // Deploy onto an address that already had an account (e.g.
                     // a pre-funded CREATE2 address): java keeps the account,
@@ -831,9 +910,16 @@ impl DatabaseCommit for TronDatabase {
                 }
             }
 
-            self.accounts
-                .put(&tron_addr, &tron_account)
-                .expect("db error in DatabaseCommit::commit writing account");
+            // java's `RepositoryImpl.commitAccountCache` stores only accounts
+            // the transaction created or changed; one it merely called keeps
+            // its row. Storing it again is not neutral: a store rewrites the
+            // row in the asset-optimized form, which an account untouched
+            // since before that form existed does not have.
+            if stored_account.as_ref() != Some(&tron_account) {
+                self.accounts
+                    .put(&tron_addr, &tron_account)
+                    .expect("db error in DatabaseCommit::commit writing account");
+            }
 
             // TRON fork: write the `SmartContract` row for a surviving nested
             // deploy. java-tron `createContractImpl` builds
@@ -908,44 +994,62 @@ impl DatabaseCommit for TronDatabase {
                     Some(out)
                 });
             let hx = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
-            if self.optimize_tvm_storage {
-                self.commit_storage_optimized(&address, &tron_addr, &account.storage);
-                continue;
-            }
-            for (slot_key, slot) in &account.storage {
-                if slot.present_value == slot.original_value {
-                    continue;
-                }
-                let slot_bytes: [u8; 32] = slot_key.to_be_bytes();
-                let composite = self.compose_storage_key(&tron_addr, &slot_bytes);
-                let value_bytes: [u8; 32] = slot.present_value.to_be_bytes();
-                if sstore_trace == Some(address.into_array()) {
+            if sstore_trace == Some(address.into_array()) {
+                for (slot_key, slot) in &account.storage {
+                    if slot.present_value == slot.original_value {
+                        continue;
+                    }
                     let tx = hx(&self.root_tx_id);
                     eprintln!(
                         "SSTRACE tx={} slot={} old={} new={}",
                         &tx[..16.min(tx.len())],
-                        hx(&slot_bytes),
+                        hx(&slot_key.to_be_bytes::<32>()),
                         hx(&slot.original_value.to_be_bytes::<32>()),
-                        hx(&value_bytes),
+                        hx(&slot.present_value.to_be_bytes::<32>()),
                     );
                 }
-                // java `Storage.commit()`
-                // (org.tron.core.vm.program.Storage): a dirty row whose
-                // committed value is zero (`new DataWord(row.getValue())
-                // .isZero()`) is DELETED, not persisted as a 32-byte-zero row;
-                // only a non-zero value is `put`. `U256::is_zero` matches
-                // `DataWord.isZero` (all 32 bytes zero). VM reads/refunds are
-                // unaffected (an absent row reads back ZERO either way) — this
-                // is pure persisted-byte parity.
-                if slot.present_value.is_zero() {
-                    self.storage
-                        .delete(&composite)
-                        .expect("db error in DatabaseCommit::commit deleting zeroed storage slot");
-                } else {
-                    self.storage
-                        .put(&composite, &value_bytes)
-                        .expect("db error in DatabaseCommit::commit writing storage slot");
-                }
+            }
+            self.commit_storage(&address, &tron_addr, &account.storage);
+        }
+    }
+}
+
+impl TronDatabase {
+    /// The transaction's storage writes for one contract, in the row form the
+    /// chain is in (java `Storage.commit` / `commitOptimized`).
+    fn commit_storage(
+        &self,
+        address: &EvmAddress,
+        tron_addr: &TronAddress,
+        storage: &revm::state::EvmStorage,
+    ) {
+        if self.optimize_tvm_storage {
+            self.commit_storage_optimized(address, tron_addr, storage);
+            return;
+        }
+        for (slot_key, slot) in storage {
+            if slot.present_value == slot.original_value {
+                continue;
+            }
+            let slot_bytes: [u8; 32] = slot_key.to_be_bytes();
+            let composite = self.compose_storage_key(tron_addr, &slot_bytes);
+            let value_bytes: [u8; 32] = slot.present_value.to_be_bytes();
+            // java `Storage.commit()`
+            // (org.tron.core.vm.program.Storage): a dirty row whose
+            // committed value is zero (`new DataWord(row.getValue())
+            // .isZero()`) is DELETED, not persisted as a 32-byte-zero row;
+            // only a non-zero value is `put`. `U256::is_zero` matches
+            // `DataWord.isZero` (all 32 bytes zero). VM reads/refunds are
+            // unaffected (an absent row reads back ZERO either way) — this
+            // is pure persisted-byte parity.
+            if slot.present_value.is_zero() {
+                self.storage
+                    .delete(&composite)
+                    .expect("db error in DatabaseCommit::commit deleting zeroed storage slot");
+            } else {
+                self.storage
+                    .put(&composite, &value_bytes)
+                    .expect("db error in DatabaseCommit::commit writing storage slot");
             }
         }
     }

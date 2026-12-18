@@ -281,6 +281,7 @@ mod tests {
             signature: Vec::new(),
             ret: Vec::new(),
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let mut unsigned = Vec::new();
         tx.encode(&mut unsigned).unwrap();
@@ -333,6 +334,7 @@ mod tests {
             signature: Vec::new(),
             ret: Vec::new(),
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let mut unsigned = Vec::new();
         tx.encode(&mut unsigned).unwrap();

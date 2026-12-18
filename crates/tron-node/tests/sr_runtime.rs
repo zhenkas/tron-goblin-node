@@ -89,6 +89,7 @@ fn seed_head(state: &StateBackends, blocks_be: &Arc<dyn KvBackend>, khaos: &tron
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     };
@@ -379,6 +380,7 @@ async fn produced_block_evicts_its_txs_from_the_mempool() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     sign_transaction(&mut tx, &ALICE_PRIV).expect("sign tx");
     let tx_bytes = tx.encode_to_vec();

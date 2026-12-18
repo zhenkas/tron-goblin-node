@@ -255,6 +255,7 @@ fn self_check_case(contract_code: &[u8], recorded_ret: i32) -> serde_json::Value
             ..Default::default()
         }],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let block = Block {
         transactions: vec![tx],
@@ -265,6 +266,7 @@ fn self_check_case(contract_code: &[u8], recorded_ret: i32) -> serde_json::Value
                 ..Default::default()
             }),
             witness_signature: vec![],
+            pq_auth_sig: None,
         }),
     };
     let bid = BlockId::from_hash_and_num(&[7u8; 32], (base + 1) as u64);

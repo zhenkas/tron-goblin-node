@@ -76,6 +76,7 @@ fn signed_block(num: i64, witness_address: &Address, signer_priv: &[u8; 32]) -> 
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     };

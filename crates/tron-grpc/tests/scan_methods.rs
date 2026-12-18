@@ -156,6 +156,7 @@ fn put_block_with_shielded_tx(
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let block = Block {
         block_header: Some(BlockHeader {
@@ -167,6 +168,7 @@ fn put_block_with_shielded_tx(
                 ..Default::default()
             }),
             witness_signature: vec![],
+            pq_auth_sig: None,
         }),
         transactions: vec![tx],
     };
@@ -433,6 +435,7 @@ fn put_trc20_event_tx(
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let block = Block {
         block_header: Some(BlockHeader {
@@ -444,6 +447,7 @@ fn put_trc20_event_tx(
                 ..Default::default()
             }),
             witness_signature: vec![],
+            pq_auth_sig: None,
         }),
         transactions: vec![tx],
     };

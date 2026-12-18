@@ -714,6 +714,7 @@ mod tests {
                     ..Default::default()
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
         };
         let HeadEvent(value) = head_event_from_block(&block, &[0xff; 32]);

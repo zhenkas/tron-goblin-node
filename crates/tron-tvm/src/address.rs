@@ -75,3 +75,8 @@ pub const ADDR_TOTAL_ACQUIRED_RESOURCE: PrecompileAddress = make_addr(0x0100_001
 pub const ADDR_ETH_RIPEMD160: PrecompileAddress = make_addr(0x0002_0003);
 pub const ADDR_BLAKE2F: PrecompileAddress = make_addr(0x0002_0009);
 pub const ADDR_P256_VERIFY: PrecompileAddress = make_addr(0x0000_0100);
+
+// Post-quantum signatures (TIP-899), on chains that run that release.
+pub const ADDR_VERIFY_FN_DSA_512: PrecompileAddress = make_addr(0x0200_0016);
+pub const ADDR_BATCH_VALIDATE_FN_DSA_512: PrecompileAddress = make_addr(0x0200_0017);
+pub const ADDR_VALIDATE_MULTI_PQ_SIG: PrecompileAddress = make_addr(0x0200_001a);

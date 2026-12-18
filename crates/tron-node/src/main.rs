@@ -188,7 +188,32 @@ fn main() -> ExitCode {
     if result != ExitCode::SUCCESS {
         tron_node::critical_notifications::terminal_failure("unsuccessful node command");
     }
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("start") {
+        // A failed start leaves the same threads behind as a finished run;
+        // its own exit status must reach the supervisor, not an abort's.
+        leave_running_threads_behind(if result == ExitCode::SUCCESS { 0 } else { 1 });
+    }
     result
+}
+
+/// End a node that has shut down without the C runtime's exit handlers.
+///
+/// The runtime was dropped in the background: network tasks, samplers and
+/// the stores' own background threads are still alive at this point, and
+/// returning from `main` destroys the storage library's process-wide objects
+/// underneath them — the process then dies of an abort instead of exiting 0.
+/// Everything durable is already down: no block is being applied (`run`
+/// holds the apply lock), and the log appender was flushed when `execute`
+/// returned.
+#[cfg(unix)]
+fn leave_running_threads_behind(status: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` only ends the process; it runs no handlers and touches
+    // no memory.
+    unsafe { libc::_exit(status) }
 }
 
 fn execute() -> ExitCode {
@@ -1184,6 +1209,13 @@ fn run_start(args: &[String]) -> ExitCode {
         eprintln!("\ntron-node: {sig} received, shutting down");
         shutdown_sigint.shutdown();
     });
+
+    // The link only lends the endpoints the node opens anyway; it holds no
+    // state and is dropped with the runtime.
+    if let Some(link) = config.uplink.clone() {
+        let report: uplink::Report = std::sync::Arc::new(|line: &str| tracing::info!("{line}"));
+        rt.spawn(uplink::dial_forever(link, report));
+    }
 
     let result: Result<(), RunError> = rt.block_on(run(config, shutdown));
     // `run` already drained every durable-state task in its grace window, so

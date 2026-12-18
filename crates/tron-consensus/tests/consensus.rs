@@ -235,6 +235,7 @@ fn make_block(num: i64, timestamp: i64, witness: &Address) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     }
 }

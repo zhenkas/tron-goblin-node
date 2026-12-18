@@ -102,6 +102,7 @@ fn empty_block(num: i64, parent_hash: [u8; 32]) -> Block {
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     }
@@ -138,6 +139,7 @@ fn transfer_block(num: i64, parent_hash: [u8; 32], from: [u8; 21], to: [u8; 21],
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     Block {
         block_header: Some(BlockHeader {
@@ -152,6 +154,7 @@ fn transfer_block(num: i64, parent_hash: [u8; 32], from: [u8; 21], to: [u8; 21],
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: vec![tx],
     }

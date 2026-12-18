@@ -68,6 +68,13 @@ pub struct JournalCfg {
     /// balance -- java-tron `Program.suicide` under
     /// `allowTvmTransferTrc10`. `None` keeps upstream burn-by-zeroing.
     pub tron_blackhole: Option<Address>,
+    /// TRON fork: the address a top-level `CreateSmartContract` is deploying.
+    /// The executor runs its constructor as a call to a pre-installed account,
+    /// so the journal never sees a CREATE for it; java registers it with
+    /// `putNewContract` before the constructor runs, and `isNewContract` is
+    /// true for it in every frame of the transaction. With proposal #94 that
+    /// decides whether a SELFDESTRUCT in the constructor destroys the contract.
+    pub tron_top_level_deploy: Option<Address>,
     /// TRON fork: when `Some`, the full 256-bit value the `CHAINID` opcode must
     /// push. java `Program.getChainId` returns the genesis block id truncated to
     /// its last 4 bytes once `ALLOW_TVM_COMPATIBLE_EVM` (#60) or
@@ -1015,6 +1022,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             _ => None,
         };
 
+        let new_in_tx = self.cfg.tron_top_level_deploy == Some(address);
         let acc = self.state.get_mut(&address).unwrap();
         let balance = acc.info.balance;
 
@@ -1033,7 +1041,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             .unwrap_or_else(|| spec.is_enabled_in(CANCUN));
 
         // EIP-6780 (Cancun hard-fork): selfdestruct only if contract is created in the same tx
-        let journal_entry = if acc.is_created_locally() || !is_cancun_enabled {
+        let journal_entry = if acc.is_created_locally() || new_in_tx || !is_cancun_enabled {
             // EIP-7708: Track first self-destruction for remaining balance log.
             // Only track when account is actually destroyed and delayed burn is not disabled.
             if destroyed_status == SelfdestructionRevertStatus::GloballySelfdestroyed

@@ -42,6 +42,7 @@ fn sample_block(num: i64) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     }
 }
@@ -79,6 +80,7 @@ fn sample_transaction(amount: i64) -> Transaction {
         signature: vec![vec![0xaa; 65]],
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 

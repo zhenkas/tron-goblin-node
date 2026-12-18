@@ -28,6 +28,7 @@
 use prost::Message;
 use tron_crypto::address::Address;
 use tron_crypto::hash::sha256;
+use tron_crypto::pq::{pq_address, pq_verify, PqScheme};
 use tron_crypto::signature::{RecoverableSignature, SigError};
 use tron_proto::Block;
 
@@ -118,6 +119,67 @@ pub fn verify_witness_signature(
         });
     }
     Ok(recovered)
+}
+
+/// How a chain treats `BlockHeader.pq_auth_sig`.
+pub enum PqBlockRules<'a> {
+    /// The chain's software predates the field (mainnet): it is an unknown
+    /// field there and plays no part in validation.
+    Unknown,
+    /// The chain runs the post-quantum release (Nile). The closure answers
+    /// `DynamicPropertiesStore.isPqSchemeAllowed` for the current state.
+    Known(&'a dyn Fn(PqScheme) -> bool),
+}
+
+/// `BlockCapsule.validateSignature`: the block is signed by the key that
+/// `expected_signer` (the producer's witness-permission address, or its
+/// account address — see the executor's `expected_block_signer`) names.
+///
+/// Where the post-quantum release runs, exactly one of `witness_signature`
+/// and `pq_auth_sig` must be present, and a `pq_auth_sig` must be of an
+/// activated scheme, carry a key that derives to `expected_signer` and verify
+/// over `sha256(raw_data)`.
+pub fn verify_block_signature(
+    block: &Block,
+    expected_signer: &Address,
+    pq: PqBlockRules<'_>,
+) -> Result<(), BlockValidateError> {
+    let PqBlockRules::Known(scheme_allowed) = pq else {
+        return verify_witness_signature(block, Some(expected_signer)).map(|_| ());
+    };
+    let header = block
+        .block_header
+        .as_ref()
+        .ok_or(BlockValidateError::MissingHeader)?;
+    let has_legacy = !header.witness_signature.is_empty();
+    let Some(pq_sig) = header.pq_auth_sig.as_ref() else {
+        // Reports `MissingSignature` itself when neither is present.
+        return verify_witness_signature(block, Some(expected_signer)).map(|_| ());
+    };
+    if has_legacy {
+        return Err(BlockValidateError::PqSignature(
+            "witness_signature and pq_auth_sig are mutually exclusive",
+        ));
+    }
+    let scheme = PqScheme::from_wire(pq_sig.scheme)
+        .filter(|s| scheme_allowed(*s))
+        .ok_or(BlockValidateError::PqSignature("pq_auth_sig scheme is not allowed"))?;
+    if pq_sig.public_key.len() != scheme.public_key_len() {
+        return Err(BlockValidateError::PqSignature("pq_auth_sig public key length mismatch"));
+    }
+    if pq_address(&pq_sig.public_key) != *expected_signer {
+        return Err(BlockValidateError::PqSignature(
+            "pq_auth_sig public key does not match witness permission address",
+        ));
+    }
+    if !scheme.signature_len_valid(pq_sig.signature.len()) {
+        return Err(BlockValidateError::PqSignature("pq_auth_sig signature length mismatch"));
+    }
+    let hash = block_raw_hash(block)?;
+    if !pq_verify(scheme, &pq_sig.public_key, &hash, &pq_sig.signature) {
+        return Err(BlockValidateError::PqSignature("pq_auth_sig does not verify"));
+    }
+    Ok(())
 }
 
 /// Re-derive the transactions' Merkle root and compare against
@@ -245,6 +307,8 @@ pub enum BlockValidateError {
         header_has: Vec<u8>,
         expected: [u8; 32],
     },
+    #[error("{0}")]
+    PqSignature(&'static str),
     #[error("signature error: {0}")]
     Sig(#[from] SigError),
     #[error("address: {0}")]

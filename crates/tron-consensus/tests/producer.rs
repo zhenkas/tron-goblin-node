@@ -19,6 +19,7 @@ fn dummy_tx() -> Transaction {
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 

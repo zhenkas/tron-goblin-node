@@ -21,8 +21,49 @@ pub struct PrivateNetworkConfig {
 }
 fn default_private_tip_poll_interval_ms() -> u64 { 1000 }
 
+/// The public chain a node follows (`chain = "nile"`). Mainnet when absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChainName {
+    #[default]
+    Mainnet,
+    Nile,
+}
+
+impl ChainName {
+    pub fn chain(self) -> tron_types::Chain {
+        match self {
+            ChainName::Mainnet => tron_types::Chain::Mainnet,
+            ChainName::Nile => tron_types::Chain::Nile,
+        }
+    }
+
+    /// `node.p2p.version` of the chain's configuration.
+    pub fn p2p_version(self) -> i32 {
+        match self {
+            ChainName::Mainnet => tron_net::MAINNET_P2P_VERSION,
+            ChainName::Nile => tron_net::NILE_P2P_VERSION,
+        }
+    }
+}
+
+/// `seed.node.ip.list` of `config-nile.conf`.
+pub const NILE_SEED_NODES: [&str; 5] = [
+    "44.236.192.97:18888",
+    "44.236.125.107:18888",
+    "44.232.119.174:18888",
+    "52.39.105.180:18888",
+    "54.70.52.47:18888",
+];
+
+/// What `eth_chainId` reports on Nile: the last four bytes of its genesis id.
+pub const NILE_CHAIN_ID: u64 = 0xcd86_90dc;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
+    /// Public chain to follow: `"mainnet"` (default) or `"nile"`.
+    #[serde(default)]
+    pub chain: ChainName,
     /// Immutable, explicitly isolated private-chain profile. Public builds reject it.
     #[serde(default)]
     pub private_network: Option<PrivateNetworkConfig>,
@@ -151,6 +192,13 @@ pub struct NodeConfig {
     /// Thread and memory limits of the process (`[limits]`).
     #[serde(default)]
     pub limits: LimitsConfig,
+
+    /// An outbound link that lends local endpoints of this node to the
+    /// program that reads it on another machine (`[uplink]`, see the `uplink`
+    /// crate). For a node that cannot be reached from where its reader runs.
+    /// Off when the section is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink: Option<uplink::DialConfig>,
 }
 
 /// `[limits]` — thread pools and memory budgets of the process.
@@ -269,6 +317,53 @@ impl LimitsConfig {
         )?;
         range("index_decode_threads", self.index_decode_threads as u64, 1, 16)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_chain_follows_mainnet_and_keeps_its_defaults() {
+        let mut config: NodeConfig = toml::from_str("").unwrap();
+        assert_eq!(config.chain, ChainName::Mainnet);
+        let before = (config.p2p.discover_tree_urls.clone(), config.p2p.peers.clone(), config.rpc.chain_id);
+        config.apply_chain_defaults();
+        assert_eq!(
+            (config.p2p.discover_tree_urls.clone(), config.p2p.peers.clone(), config.rpc.chain_id),
+            before
+        );
+        assert_eq!(config.chain.p2p_version(), 11_111);
+    }
+
+    #[test]
+    fn nile_gets_its_own_seeds_and_chain_id_and_no_mainnet_tree() {
+        let mut config: NodeConfig = toml::from_str("chain = \"nile\"").unwrap();
+        config.apply_chain_defaults();
+        assert_eq!(config.chain.p2p_version(), 201_910_292);
+        assert!(config.p2p.discover_tree_urls.is_empty());
+        assert_eq!(config.p2p.peers, NILE_SEED_NODES);
+        assert_eq!(config.rpc.chain_id, 3_448_148_188);
+        let genesis = tron_types::genesis_block_id(&config.chain.chain().genesis_inputs());
+        assert_eq!(&genesis.as_bytes()[28..], &(NILE_CHAIN_ID as u32).to_be_bytes());
+    }
+
+    #[test]
+    fn what_the_operator_set_for_nile_is_kept() {
+        let mut config: NodeConfig = toml::from_str(
+            "chain = \"nile\"\n[rpc]\nchain_id = 7\n[p2p]\npeers = [\"10.0.0.1:18888\"]\ndiscover_tree_urls = [\"tree://X@example.org\"]",
+        )
+        .unwrap();
+        config.apply_chain_defaults();
+        assert_eq!(config.p2p.peers, ["10.0.0.1:18888"]);
+        assert_eq!(config.p2p.discover_tree_urls, ["tree://X@example.org"]);
+        assert_eq!(config.rpc.chain_id, 7);
+    }
+
+    #[test]
+    fn an_unknown_chain_is_refused() {
+        assert!(toml::from_str::<NodeConfig>("chain = \"shasta\"").is_err());
     }
 }
 
@@ -1475,6 +1570,7 @@ fn default_max_peers() -> usize {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            chain: ChainName::Mainnet,
             private_network: None,
             data_dir: default_data_dir(),
             rpc: RpcConfig::default(),
@@ -1497,6 +1593,7 @@ impl Default for NodeConfig {
             sim: SimConfig::default(),
             mempool: MempoolSettings::default(),
             limits: LimitsConfig::default(),
+            uplink: None,
         }
     }
 }
@@ -2058,6 +2155,26 @@ impl NodeConfig {
             path: path.to_path_buf(),
             source: e,
         })
+    }
+
+    /// Replace the settings whose built-in defaults name mainnet with the
+    /// selected chain's own. Anything the operator set explicitly is kept.
+    /// A no-op on mainnet.
+    pub fn apply_chain_defaults(&mut self) {
+        if self.chain != ChainName::Nile {
+            return;
+        }
+        if self.p2p.discover_tree_urls == default_discover_tree_urls() {
+            // Nile publishes no discovery tree; mainnet's would only yield
+            // peers of another chain.
+            self.p2p.discover_tree_urls.clear();
+        }
+        if self.p2p.peers.is_empty() {
+            self.p2p.peers = NILE_SEED_NODES.iter().map(|s| s.to_string()).collect();
+        }
+        if self.rpc.chain_id == default_chain_id() {
+            self.rpc.chain_id = NILE_CHAIN_ID;
+        }
     }
 
     /// Return a `vm` view with java-tron's `postProcess` rules applied

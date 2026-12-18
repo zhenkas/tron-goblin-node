@@ -85,6 +85,7 @@ fn block_id_from_block_with_full_header() {
         block_header: Some(BlockHeader {
             raw_data: Some(raw.clone()),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     let from_block = block_id_from_block(&block).unwrap();
@@ -128,6 +129,7 @@ fn sample_transfer_tx() -> Transaction {
         signature: vec![vec![0xaa; 65]],
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 
@@ -164,6 +166,7 @@ fn tx_id_errors_when_raw_data_missing() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     assert!(tx_id(&tx).is_err());
 }
@@ -358,6 +361,7 @@ fn signing_a_transaction_with_no_raw_data_errors() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let priv_key = [1u8; 32];
     assert!(sign_transaction(&mut tx, &priv_key).is_err());
@@ -381,6 +385,7 @@ fn sample_block(num: i64) -> tron_proto::Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     }
 }

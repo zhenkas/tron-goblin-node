@@ -463,7 +463,13 @@ pub fn dispatch_execute(
         }
         ContractType::ProposalCreateContract => {
             let c = unpack::<tron_proto::ProposalCreateContract>(parameter)?;
-            crate::proposal::execute_proposal_create(stores.proposals, stores.dyn_props, &c)
+            let order = tron_chainbase::proposal_parameter_order(&parameter.value, 2);
+            crate::proposal::execute_proposal_create_in_order(
+                stores.proposals,
+                stores.dyn_props,
+                &c,
+                &order,
+            )
         }
         ContractType::ProposalApproveContract => {
             let c = unpack::<tron_proto::ProposalApproveContract>(parameter)?;

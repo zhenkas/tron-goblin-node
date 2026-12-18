@@ -161,6 +161,9 @@ pub mod keys {
     // --- Fee accounting -----------------------------------------------
     pub const TOTAL_TRANSACTION_COST: &[u8] = b"TOTAL_TRANSACTION_COST";
     pub const TOTAL_CREATE_ACCOUNT_COST: &[u8] = b"TOTAL_CREATE_ACCOUNT_COST";
+    /// java names the constant `TOTAL_CREATE_WITNESS_COST`; the stored key
+    /// ends in `FEE`.
+    pub const TOTAL_CREATE_WITNESS_FEE: &[u8] = b"TOTAL_CREATE_WITNESS_FEE";
     pub const BURN_TRX_AMOUNT: &[u8] = b"BURN_TRX_AMOUNT";
     pub const TRANSACTION_FEE_POOL: &[u8] = b"TRANSACTION_FEE_POOL";
     pub const ALLOW_TRANSACTION_FEE_POOL: &[u8] = b"ALLOW_TRANSACTION_FEE_POOL";
@@ -997,6 +1000,15 @@ impl DynamicPropertiesStore {
     pub fn add_total_create_account_cost(&self, amount: i64) {
         let cur = self.total_create_account_cost();
         self.put_long(keys::TOTAL_CREATE_ACCOUNT_COST, cur.wrapping_add(amount));
+    }
+
+    pub fn total_create_witness_cost(&self) -> i64 {
+        self.get_long(keys::TOTAL_CREATE_WITNESS_FEE).unwrap_or(0)
+    }
+    /// Mirrors `DynamicPropertiesStore.addTotalCreateWitnessCost(fee)`.
+    pub fn add_total_create_witness_cost(&self, amount: i64) {
+        let cur = self.total_create_witness_cost();
+        self.put_long(keys::TOTAL_CREATE_WITNESS_FEE, cur.wrapping_add(amount));
     }
 }
 

@@ -52,14 +52,6 @@ use crate::evm::TronPrecompiles;
 /// Mirrors java-tron's `VMConfig.allowDynamicEnergy()` gate: when off,
 /// the per-contract `energy_factor` (even if non-zero in chainbase) must
 /// NOT multiply opcode gas. See `actuator/.../vm/VM.java` line ~27.
-/// Mainnet burn account (`TLsV52sRDL79HXGGm9yzwKibb6BeruhUzy`) as a
-/// 20-byte EVM address -- the journal's self-target SELFDESTRUCT
-/// redirect (java `Repository.getBlackHoleAddress()`).
-const BLACKHOLE_EVM_ADDRESS: [u8; 20] = [
-    0x77, 0x94, 0x4d, 0x19, 0xc0, 0x52, 0xb7, 0x3e, 0xe2, 0x28, 0x68, 0x23, 0xaa, 0x83, 0xf8,
-    0x13, 0x8c, 0xb7, 0x03, 0x2f,
-];
-
 fn dynamic_energy_active(dyn_props: &DynamicPropertiesStore) -> bool {
     dyn_props.get_long(b"ALLOW_DYNAMIC_ENERGY").unwrap_or(0) == 1
 }
@@ -595,10 +587,11 @@ fn execute_trigger_inner(
         Arc::clone(&stores.storage),
     )
     .with_fork_flags(
-        stores.dynamic_properties.fork_passed(tron_chainbase::fork::VERSION_4_8_2_2),
+        stores.dynamic_properties.release_passed(tron_chainbase::fork::Release::V4_8_2_2),
         stores.dynamic_properties.allow_tvm_storage_optimization(),
     )
-    .with_legacy_read_protection(stores.dynamic_properties.allow_optimize_tvm_storage_key());
+    .with_legacy_read_protection(stores.dynamic_properties.allow_optimize_tvm_storage_key())
+    .with_block_timestamp_ms(block.block_timestamp_ms);
     if let Some(tx_id) = root_tx_id {
         tron_db = tron_db.with_root_tx_id(tx_id);
     }
@@ -759,7 +752,7 @@ fn execute_trigger_inner(
             Some(proposals.allow_tvm_selfdestruct_restriction),
             proposals
                 .allow_tvm_transfer_trc10
-                .then(|| EvmAddress::from_slice(&BLACKHOLE_EVM_ADDRESS)),
+                .then(|| EvmAddress::from_slice(&tron_types::blackhole_address()[1..])),
             Some(proposals.allow_energy_adjustment),
         );
         ctx.journaled_state
@@ -999,10 +992,11 @@ fn execute_trigger_inner_with_tracer(
         Arc::clone(&stores.storage),
     )
     .with_fork_flags(
-        stores.dynamic_properties.fork_passed(tron_chainbase::fork::VERSION_4_8_2_2),
+        stores.dynamic_properties.release_passed(tron_chainbase::fork::Release::V4_8_2_2),
         stores.dynamic_properties.allow_tvm_storage_optimization(),
     )
-    .with_legacy_read_protection(stores.dynamic_properties.allow_optimize_tvm_storage_key());
+    .with_legacy_read_protection(stores.dynamic_properties.allow_optimize_tvm_storage_key())
+    .with_block_timestamp_ms(block.block_timestamp_ms);
     if let Some(tx_id) = root_tx_id {
         tron_db = tron_db.with_root_tx_id(tx_id);
     }
@@ -1163,7 +1157,7 @@ fn execute_trigger_inner_with_tracer(
             Some(proposals.allow_tvm_selfdestruct_restriction),
             proposals
                 .allow_tvm_transfer_trc10
-                .then(|| EvmAddress::from_slice(&BLACKHOLE_EVM_ADDRESS)),
+                .then(|| EvmAddress::from_slice(&tron_types::blackhole_address()[1..])),
             Some(proposals.allow_energy_adjustment),
         );
         ctx.journaled_state
@@ -1611,11 +1605,12 @@ fn execute_create_inner(
         Arc::clone(&stores.storage),
     )
     .with_fork_flags(
-        stores.dynamic_properties.fork_passed(tron_chainbase::fork::VERSION_4_8_2_2),
+        stores.dynamic_properties.release_passed(tron_chainbase::fork::Release::V4_8_2_2),
         stores.dynamic_properties.allow_tvm_storage_optimization(),
     )
     .with_legacy_read_protection(stores.dynamic_properties.allow_optimize_tvm_storage_key())
-    .with_root_tx_id(*tx_id);
+    .with_root_tx_id(*tx_id)
+    .with_block_timestamp_ms(block.block_timestamp_ms);
     if let Some(idx) = &stores.block_index {
         tron_db = tron_db.with_block_index(Arc::clone(idx));
     }
@@ -1833,9 +1828,15 @@ fn execute_create_inner(
             Some(proposals.allow_tvm_selfdestruct_restriction),
             proposals
                 .allow_tvm_transfer_trc10
-                .then(|| EvmAddress::from_slice(&BLACKHOLE_EVM_ADDRESS)),
+                .then(|| EvmAddress::from_slice(&tron_types::blackhole_address()[1..])),
             Some(proposals.allow_energy_adjustment),
         );
+        // java `VMActuator.create` → `rootRepository.createContract` →
+        // `putNewContract`: the contract being deployed is "new in this
+        // transaction" for its own constructor, so a SELFDESTRUCT there
+        // destroys it under proposal #94 as well.
+        ctx.journaled_state
+            .set_tron_top_level_deploy(Some(evm_contract_addr));
         ctx.journaled_state
             .set_tron_chain_id_word(Some(tron_chain_id_word(stores)));
         // TRON storage isolation: before ENERGY_LIMIT_HARD_FORK a child
@@ -1975,6 +1976,33 @@ fn execute_create_inner(
                         tron_proto::transaction::result::ContractResult::OutOfEnergy
                     },
                     energy_used: energy_limit,
+                }
+            } else if matches!(stores.accounts.get(&tron_contract_addr), Ok(None)) {
+                // The constructor destroyed the contract it was deploying: the
+                // commit above removed the pre-installed account. java reaches
+                // the same end through `TransactionTrace.finalization`, which
+                // runs `deleteContract` for every address in
+                // `result.getDeleteAccounts()` after the commit — no account,
+                // code, contract or ABI row is left. Nothing may be written
+                // back here.
+                stores
+                    .code
+                    .delete(tron_contract_addr.as_bytes())
+                    .expect("db error in execute_create dropping code of a destroyed deploy");
+                if let Some(contracts) = &stores.contracts {
+                    contracts
+                        .delete(&tron_contract_addr)
+                        .expect("db error in execute_create dropping contract row of a destroyed deploy");
+                }
+                if let Some(abi_store) = &stores.abi {
+                    abi_store
+                        .delete(&tron_contract_addr)
+                        .expect("db error in execute_create dropping abi of a destroyed deploy");
+                }
+                VmOutcome::Success {
+                    return_data: tron_contract_addr.as_bytes().to_vec(),
+                    energy_used: total_with_deposit,
+                    logs: collect_vm_logs(logs),
                 }
             } else {
                 // java-tron derives the STORED deployed code differently across

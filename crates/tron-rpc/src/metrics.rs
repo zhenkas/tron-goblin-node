@@ -290,6 +290,16 @@ impl Metrics {
         self.active_peers.store(n, Ordering::Relaxed);
     }
 
+    /// Peers we dialed and currently hold.
+    pub fn active_peers(&self) -> i64 {
+        self.active_peers.load(Ordering::Relaxed)
+    }
+
+    /// Peers that dialed us and are currently connected.
+    pub fn p2p_inbound_peers(&self) -> i64 {
+        self.p2p_inbound_peers.load(Ordering::Relaxed)
+    }
+
     /// Set the current count of inbound peers syncing FROM us.
     pub fn set_p2p_inbound_peers(&self, n: i64) {
         self.p2p_inbound_peers.store(n, Ordering::Relaxed);

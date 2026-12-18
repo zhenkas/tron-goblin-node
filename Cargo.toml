@@ -3,6 +3,10 @@ exclude = ["vendor/tidesdb"]
 resolver = "2"
 members = [
     "crates/critical-notify",
+    # The outbound link of a node behind NAT; also built into readers outside this workspace.
+    "crates/uplink",
+    # Mutual TLS by exchanged certificates, shared with programs outside this workspace.
+    "crates/pinned-tls",
     "crates/tron-crypto",
     "crates/tron-proto",
     "crates/tron-types",
@@ -84,6 +88,10 @@ secp256k1 = { version = "0.29", features = ["recovery"] }
 # RustCrypto org — same maintainers as k256 above). Used for the
 # optional SM2 signing path TRON exposes alongside secp256k1.
 sm2 = { version = "0.13", features = ["arithmetic", "dsa", "std"] }
+# Falcon-512 in its original (round 3) form, PQClean's C code. The Nile test
+# network signs blocks and transactions with it (TIP-899, `FN_DSA_512`).
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
 # Utilities
 hex = "0.4"
 thiserror = "1"

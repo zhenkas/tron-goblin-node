@@ -39,6 +39,7 @@ fn synthetic_chain(count: i64) -> Vec<(BlockId, Block)> {
                     account_state_root: Vec::new(),
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
         };
         let id = tron_types::block_id_from_block(&block).unwrap();

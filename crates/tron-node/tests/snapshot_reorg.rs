@@ -104,6 +104,7 @@ fn build_block_with_ts(num: i64, parent_hash: [u8; 32], timestamp: i64) -> Block
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");

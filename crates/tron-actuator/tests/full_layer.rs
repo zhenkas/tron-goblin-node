@@ -92,6 +92,28 @@ fn witness_create_round_trip() {
     assert!(witnesses.contains(&addr(ALICE)).unwrap());
 }
 
+/// java `WitnessCreateActuator` ends with `addTotalCreateWitnessCost(cost)`.
+/// Found missing by a mainnet state comparison at block 88,671,735: the
+/// stored `TOTAL_CREATE_WITNESS_FEE` was short by exactly three upgrade costs.
+#[test]
+fn witness_create_adds_its_cost_to_the_running_total() {
+    let accounts = AccountStore::new(mem());
+    let witnesses = WitnessStore::new(mem());
+    let dp = DynamicPropertiesStore::new(mem());
+    dp.put_long(b"ACCOUNT_UPGRADE_COST", 9_999_000_000);
+    dp.put_long(b"TOTAL_CREATE_WITNESS_FEE", 419 * 9_999_000_000);
+
+    for owner in [ALICE, BOB] {
+        put_account(&accounts, owner, 100_000_000_000_000);
+        let c = tron_proto::WitnessCreateContract {
+            owner_address: owner.to_vec(),
+            url: b"https://sr.example".to_vec(),
+        };
+        witness::execute_witness_create(&accounts, &witnesses, &dp, &c).unwrap();
+    }
+    assert_eq!(dp.get_long(b"TOTAL_CREATE_WITNESS_FEE"), Some(421 * 9_999_000_000));
+}
+
 #[test]
 fn witness_create_rejects_invalid_url() {
     let accounts = AccountStore::new(mem());

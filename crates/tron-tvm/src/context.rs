@@ -66,6 +66,18 @@ pub trait EvmContext {
             == 1
     }
 
+    /// `ALLOW_FN_DSA_512` as the transaction's proposal snapshot has it. Off
+    /// unless the context carries a snapshot: the flag exists only on a
+    /// chain that runs the post-quantum release.
+    fn allow_fn_dsa_512(&self) -> bool {
+        false
+    }
+
+    /// `ALLOW_ML_DSA_44`, likewise.
+    fn allow_ml_dsa_44(&self) -> bool {
+        false
+    }
+
     /// Latest block number (head). Used by some precompiles to compute
     /// expiry windows.
     fn block_number(&self) -> i64;

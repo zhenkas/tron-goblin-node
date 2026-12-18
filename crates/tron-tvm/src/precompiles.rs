@@ -71,6 +71,10 @@ pub enum PrecompileImpl {
     EthRipemd160,
     Blake2F,
     P256Verify,
+    // Post-quantum signatures (TIP-899)
+    VerifyFnDsa512,
+    BatchValidateFnDsa512,
+    ValidateMultiPqSig,
 }
 
 /// All defined precompiles, in declaration order. Useful for building a
@@ -110,6 +114,9 @@ pub const ALL_PRECOMPILES: &[PrecompileImpl] = &[
     PrecompileImpl::EthRipemd160,
     PrecompileImpl::Blake2F,
     PrecompileImpl::P256Verify,
+    PrecompileImpl::VerifyFnDsa512,
+    PrecompileImpl::BatchValidateFnDsa512,
+    PrecompileImpl::ValidateMultiPqSig,
 ];
 
 /// Returns true iff `pre` is dispatched under the active proposal set.
@@ -149,6 +156,10 @@ pub fn precompile_enabled(pre: PrecompileImpl, p: &crate::proposals::ProposalSet
         // Off → no precompile dispatch, matching `getContractForAddress`
         // returning null.
         P256Verify => p.allow_tvm_osaka,
+        // Post-quantum signatures: each address exists only while its scheme
+        // is activated; the mixed multi-signature one with either scheme.
+        VerifyFnDsa512 | BatchValidateFnDsa512 => p.allow_fn_dsa_512,
+        ValidateMultiPqSig => p.allow_fn_dsa_512 || p.allow_ml_dsa_44,
     }
 }
 
@@ -202,6 +213,9 @@ impl PrecompileImpl {
             Self::EthRipemd160 => ADDR_ETH_RIPEMD160,
             Self::Blake2F => ADDR_BLAKE2F,
             Self::P256Verify => ADDR_P256_VERIFY,
+            Self::VerifyFnDsa512 => ADDR_VERIFY_FN_DSA_512,
+            Self::BatchValidateFnDsa512 => ADDR_BATCH_VALIDATE_FN_DSA_512,
+            Self::ValidateMultiPqSig => ADDR_VALIDATE_MULTI_PQ_SIG,
         }
     }
 
@@ -300,6 +314,11 @@ impl PrecompileImpl {
             // EVM-compat extras with java-tron's pinned costs.
             Self::Blake2F => blake2f_energy_cost(input),
             Self::P256Verify => 6_900,
+            Self::VerifyFnDsa512 => crate::pq_precompiles::VERIFY_FN_DSA_512_ENERGY,
+            Self::BatchValidateFnDsa512 => {
+                crate::pq_precompiles::batch_validate_fn_dsa_512_energy(input)
+            }
+            Self::ValidateMultiPqSig => crate::pq_precompiles::validate_multi_pq_sig_energy(input),
             // java-tron `Ripempd160.getEnergyForData`: `600 + 120 per
             // 32-byte word (rounded up)`. Identical to revm's RIPEMD160
             // cost, but charged here because TRON's 0x03 output differs
@@ -398,6 +417,9 @@ impl PrecompileImpl {
             Self::VerifyBurnProof => Ok(crate::shielded::verify_burn_proof(input)),
             Self::Blake2F => blake2f_precompile(input),
             Self::P256Verify => Ok(p256_verify_precompile(input)),
+            Self::VerifyFnDsa512 => Ok(crate::pq_precompiles::verify_fn_dsa_512(input)),
+            Self::BatchValidateFnDsa512 => crate::pq_precompiles::batch_validate_fn_dsa_512(input),
+            Self::ValidateMultiPqSig => crate::pq_precompiles::validate_multi_pq_sig(input, ctx),
         }
     }
 }
@@ -863,7 +885,7 @@ fn long_to_32_bytes(v: i64) -> Vec<u8> {
 }
 
 /// `dataBoolean(true) = [0x..0x01]` (32 bytes, last byte = 0/1).
-fn data_boolean(v: bool) -> Vec<u8> {
+pub(crate) fn data_boolean(v: bool) -> Vec<u8> {
     let mut out = vec![0u8; WORD_SIZE];
     out[31] = u8::from(v);
     out
@@ -887,7 +909,7 @@ fn word_to_long_safe(word: &[u8; WORD_SIZE]) -> i64 {
 /// Decode a 32-byte word as a TRON address: take the last 20 bytes and
 /// prepend the mainnet `0x41` prefix. Matches java-tron's
 /// `DataWord.toTronAddress`.
-fn word_to_tron_address(word: &[u8; WORD_SIZE]) -> Address {
+pub(crate) fn word_to_tron_address(word: &[u8; WORD_SIZE]) -> Address {
     let mut buf = [0u8; ADDRESS_LENGTH];
     buf[0] = 0x41;
     buf[1..].copy_from_slice(&word[12..32]);
@@ -895,7 +917,7 @@ fn word_to_tron_address(word: &[u8; WORD_SIZE]) -> Address {
 }
 
 /// Split `input` into 32-byte words. Trailing partial bytes are zero-padded.
-fn parse_words(input: &[u8]) -> Vec<[u8; WORD_SIZE]> {
+pub(crate) fn parse_words(input: &[u8]) -> Vec<[u8; WORD_SIZE]> {
     let mut out = Vec::with_capacity(input.len().div_ceil(WORD_SIZE));
     for chunk in input.chunks(WORD_SIZE) {
         let mut w = [0u8; WORD_SIZE];
@@ -1080,7 +1102,7 @@ const SIG_LENGTH: usize = 65;
 /// java-tron `DataWord.intValueSafe()` — the low 32 bits as a non-negative
 /// `int`, saturated to `Integer.MAX_VALUE` when the word occupies more than
 /// 4 bytes or the low word would read as a negative `int`.
-fn word_int_value_safe(word: &[u8; WORD_SIZE]) -> usize {
+pub(crate) fn word_int_value_safe(word: &[u8; WORD_SIZE]) -> usize {
     if word[..28].iter().any(|&b| b != 0) || word[28] & 0x80 != 0 {
         return i32::MAX as usize;
     }
@@ -1118,7 +1140,7 @@ fn extract_bytes(data: &[u8], offset: usize, len: usize) -> Option<Vec<u8>> {
 /// maps `None` differently: `BatchValidateSign` returns the caught
 /// all-zero word, while `ValidateMultiSign` propagates
 /// [`PrecompileError::UncaughtThrow`].
-fn extract_sig_array(words: &[[u8; WORD_SIZE]], offset: usize, data: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn extract_sig_array(words: &[[u8; WORD_SIZE]], offset: usize, data: &[u8]) -> Option<Vec<Vec<u8>>> {
     if words.is_empty() || offset > words.len() - 1 {
         return Some(Vec::new());
     }
@@ -1224,7 +1246,7 @@ fn recover_addr_by_elem(elem: &BytesElem, hash: &[u8; WORD_SIZE]) -> Option<[u8;
 /// signature over `hash`. Returns `None` on any failure (empty/short sig,
 /// invalid components, recovery error) so the caller skips it (java returns
 /// an empty address, which matches no permission key / address).
-fn recover_addr_by_sign(sign: &[u8], hash: &[u8; WORD_SIZE]) -> Option<[u8; 20]> {
+pub(crate) fn recover_addr_by_sign(sign: &[u8], hash: &[u8; WORD_SIZE]) -> Option<[u8; 20]> {
     use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
     if sign.len() < SIG_LENGTH {
         return None;
@@ -1641,7 +1663,7 @@ fn validate_multi_sign(input: &[u8], ctx: &dyn EvmContext) -> PrecompileResult {
 /// * `0` → `owner_permission`
 /// * `1` → `witness_permission`
 /// * `2..` → `active_permission[id - 2]`
-fn select_permission(account: &tron_proto::Account, id: i32) -> Option<tron_proto::Permission> {
+pub(crate) fn select_permission(account: &tron_proto::Account, id: i32) -> Option<tron_proto::Permission> {
     match id {
         // java `getPermissionById(0)` falls back to `getDefaultPermission` when
         // the account carries no stored owner permission: a synthetic

@@ -147,6 +147,7 @@ fn build_trigger_tx(caller_priv: &[u8; 32], caller: [u8; 21], contract: [u8; 21]
             ..Default::default()
         }],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, caller_priv).expect("sign");
     tx
@@ -174,6 +175,7 @@ fn build_block(
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: txs,
     };
@@ -568,6 +570,7 @@ fn applied_blocks_archive_historical_state_exactly() {
                 ..Default::default()
             }],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         tron_types::sign_transaction(&mut tx, priv_key).expect("sign");
         tx

@@ -94,6 +94,7 @@ fn empty_block(num: i64, parent_hash: [u8; 32]) -> Block {
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     }
@@ -715,5 +716,97 @@ fn checkpoint_path_undo_log_matches_no_checkpoint_path() {
         "account store size should match between the two paths"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The field case of 2026-12-11: blocks executed during catch-up left their
+/// manifests retained (not yet barriered), then a block's changes received
+/// from a partner were written, then the node restarted. The restart replays
+/// whatever manifests it finds; the received change must survive it.
+///
+/// `direct` shows what the receiving path did before — writing the base
+/// stores itself — and that the replay then puts the older values back.
+#[test]
+fn received_state_is_not_overwritten_by_older_retained_manifests() {
+    use tron_chainbase::{UndoStoreId as Id, WriteOp};
+
+    let key = b"account-touched-by-both".to_vec();
+    let head = b"head-pointer".to_vec();
+    let run = |direct: bool| {
+        let root = tmp_checkpoint_root();
+        let cp = CheckPointV2::new(&root);
+        let state = fresh_state();
+        // An executed block in deferred-fsync mode: values in the stores,
+        // manifest retained.
+        state.accounts.put(&key, b"after-block-77").unwrap();
+        state.dyn_props.put(&head, b"77").unwrap();
+        cp.write(&[
+            CheckpointEntry {
+                db_name: Id::Accounts.db_name().to_string(),
+                key: key.clone(),
+                value: Some(b"after-block-77".to_vec()),
+            },
+            CheckpointEntry {
+                db_name: Id::DynProps.db_name().to_string(),
+                key: head.clone(),
+                value: Some(b"77".to_vec()),
+            },
+        ])
+        .unwrap();
+        assert_eq!(cp.list().unwrap().len(), 1);
+
+        // The partner's block 78.
+        let accounts = vec![WriteOp::Put(key.clone(), b"after-block-78".to_vec())];
+        let dyn_props = vec![WriteOp::Put(head.clone(), b"78".to_vec())];
+        if direct {
+            state.accounts.write_batch(&accounts).unwrap();
+            state.dyn_props.write_batch(&dyn_props).unwrap();
+        } else {
+            tron_executor::commit_received_state(
+                &[
+                    (Id::Accounts, state.accounts.clone(), accounts),
+                    (Id::DynProps, state.dyn_props.clone(), dyn_props),
+                ],
+                &cp,
+                &state,
+            )
+            .unwrap();
+            assert!(cp.list().unwrap().is_empty(), "no manifest may outlive the commit");
+        }
+
+        // Restart.
+        replay_pending_checkpoints(&state, &cp).unwrap();
+        let out = (
+            state.accounts.get(&key).unwrap().unwrap(),
+            state.dyn_props.get(&head).unwrap().unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    };
+
+    assert_eq!(
+        run(true),
+        (b"after-block-77".to_vec(), b"77".to_vec()),
+        "a direct write is undone by the replay of the retained manifest"
+    );
+    assert_eq!(run(false), (b"after-block-78".to_vec(), b"78".to_vec()));
+}
+
+/// An empty received change still clears retained manifests: nothing older
+/// may be left to replay after the receiving path has run.
+#[test]
+fn received_empty_change_clears_retained_manifests() {
+    use tron_chainbase::UndoStoreId as Id;
+    let root = tmp_checkpoint_root();
+    let cp = CheckPointV2::new(&root);
+    let state = fresh_state();
+    cp.write(&[CheckpointEntry {
+        db_name: Id::Accounts.db_name().to_string(),
+        key: b"k".to_vec(),
+        value: Some(b"v".to_vec()),
+    }])
+    .unwrap();
+    tron_executor::commit_received_state(&[], &cp, &state).unwrap();
+    assert!(cp.list().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }

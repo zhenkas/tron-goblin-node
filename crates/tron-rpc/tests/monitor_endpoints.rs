@@ -53,6 +53,28 @@ async fn monitor_getnodeinfo_returns_200_with_node_info_shape() {
 }
 
 #[tokio::test]
+async fn getnodeinfo_reports_the_connections_the_node_holds() {
+    let metrics = Arc::new(Metrics::new());
+    metrics.set_active_peers(24);
+    metrics.set_p2p_inbound_peers(30);
+    let app = router(fresh_state().with_metrics(metrics));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/wallet/getnodeinfo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v = body_to_json(res).await;
+    assert_eq!(v["activeConnectCount"], 24);
+    assert_eq!(v["passiveConnectCount"], 30);
+    assert_eq!(v["currentConnectCount"], 54);
+}
+
+#[tokio::test]
 async fn monitor_getstatsinfo_returns_metrics_info_shape() {
     let app = router(fresh_state());
     let res = app

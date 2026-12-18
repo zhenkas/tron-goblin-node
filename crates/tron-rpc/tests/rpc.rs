@@ -223,6 +223,7 @@ async fn eth_get_block_by_number_with_latest() {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     let block_id = block_id_from_block(&block).unwrap();
@@ -1640,6 +1641,7 @@ async fn get_approved_list_recovers_signers_from_signed_tx() {
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &priv_key).unwrap();
     let raw = format!("0x{}", hex::encode(tx.encode_to_vec()));
@@ -1682,6 +1684,7 @@ async fn get_sign_weight_under_threshold_with_no_account() {
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let raw = format!("0x{}", hex::encode(tx.encode_to_vec()));
     let resp = call(

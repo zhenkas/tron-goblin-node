@@ -101,6 +101,7 @@ fn build_block_salted(num: i64, parent_hash: [u8; 32], salt: i64) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");
@@ -353,6 +354,7 @@ fn build_sibling(num: i64, parent_hash: [u8; 32], ts_offset: i64) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");
@@ -652,6 +654,7 @@ fn build_bad_state_root_block(num: i64, parent_hash: [u8; 32], ts_offset: i64) -
                 account_state_root: vec![0xff; 32], // deliberately wrong
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");

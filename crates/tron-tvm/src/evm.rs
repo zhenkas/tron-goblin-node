@@ -116,6 +116,12 @@ impl EvmContext for TronEvmContext {
     fn allow_tvm_osaka(&self) -> bool {
         self.proposals.allow_tvm_osaka
     }
+    fn allow_fn_dsa_512(&self) -> bool {
+        self.proposals.allow_fn_dsa_512
+    }
+    fn allow_ml_dsa_44(&self) -> bool {
+        self.proposals.allow_ml_dsa_44
+    }
     fn block_number(&self) -> i64 {
         self.block_number
     }

@@ -577,7 +577,7 @@ fn validate_proposal_value(
         }
         // java 4.8.2.4: storage-key protection is independently proposable.
         AllowOptimizeTvmStorageKey => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_2_4) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_2_4) {
                 return Err(bad());
             }
             if flag(b"ALLOW_OPTIMIZE_TVM_STORAGE_KEY") == 1 {
@@ -589,7 +589,7 @@ fn validate_proposal_value(
         }
         // java 4.8.3: the four parameters below need VERSION_4_8_3 to pass.
         AllowStrictEcdsaValidation => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_3) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_3) {
                 return Err(bad());
             }
             if flag(b"ALLOW_STRICT_ECDSA_VALIDATION") == 1 {
@@ -601,7 +601,7 @@ fn validate_proposal_value(
         }
         // TIP-937: irreversible, one level at a time (0 -> 1 -> 2).
         CloseExchange => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_3) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_3) {
                 return Err(bad());
             }
             // java narrows the stored long to int before comparing.
@@ -614,7 +614,7 @@ fn validate_proposal_value(
             }
         }
         AllowTvmVotePowerOptimization => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_3) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_3) {
                 return Err(bad());
             }
             if flag(b"ALLOW_TVM_VOTE_POWER_OPTIMIZATION") == 1 {
@@ -625,7 +625,7 @@ fn validate_proposal_value(
             }
         }
         AllowTvmResourceOptimization => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_3) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_3) {
                 return Err(bad());
             }
             if flag(b"ALLOW_TVM_RESOURCE_OPTIMIZATION") == 1 {
@@ -637,7 +637,7 @@ fn validate_proposal_value(
         }
         // java 4.8.2.3: storage optimization without legacy-read protection.
         AllowOptimizeTvmStorage => {
-            if !dyn_props.fork_passed(tron_chainbase::fork::VERSION_4_8_2_3) {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::V4_8_2_3) {
                 return Err(bad());
             }
             if flag(b"ALLOW_OPTIMIZE_TVM_STORAGE") == 1 {
@@ -645,6 +645,26 @@ fn validate_proposal_value(
             }
             if value != 1 {
                 return Err(only_one("ALLOW_OPTIMIZE_TVM_STORAGE"));
+            }
+        }
+        // Post-quantum signature schemes (TIP-899, the Nile branch). Unlike
+        // most switches these can be turned off again. On a chain without
+        // the post-quantum release the codes do not exist; the release never
+        // passes there, so they are refused just the same.
+        AllowFnDsa512 | AllowMlDsa44 => {
+            if !dyn_props.release_passed(tron_chainbase::fork::Release::Pq1) {
+                return Err(bad());
+            }
+            if value != 0 && value != 1 {
+                return Err(bad());
+            }
+            let key: &[u8] = if matches!(proposal_type, AllowFnDsa512) {
+                b"ALLOW_FN_DSA_512"
+            } else {
+                b"ALLOW_ML_DSA_44"
+            };
+            if flag(key) == value {
+                return Err(bad());
             }
         }
     }
@@ -741,6 +761,8 @@ enum ProposalType {
     CloseExchange,
     AllowTvmVotePowerOptimization,
     AllowTvmResourceOptimization,
+    AllowFnDsa512,
+    AllowMlDsa44,
 }
 
 impl ProposalType {
@@ -835,6 +857,8 @@ impl ProposalType {
             102 => AllowOptimizeTvmStorageKey,
             103 => AllowTvmVotePowerOptimization,
             104 => AllowTvmResourceOptimization,
+            1000 => AllowFnDsa512,
+            1001 => AllowMlDsa44,
             _ => return None,
         })
     }
@@ -844,6 +868,19 @@ pub fn execute_proposal_create(
     proposals: &ProposalStore,
     dyn_props: &DynamicPropertiesStore,
     contract: &ProposalCreateContract,
+) -> Result<ExecutionResult, ActuatorError> {
+    execute_proposal_create_in_order(proposals, dyn_props, contract, &[])
+}
+
+/// [`execute_proposal_create`] for a contract read from a transaction:
+/// `order` is the order in which the transaction's bytes list the parameters
+/// (`tron_chainbase::proposal_parameter_order(bytes, 2)`), which java keeps in
+/// the stored proposal.
+pub fn execute_proposal_create_in_order(
+    proposals: &ProposalStore,
+    dyn_props: &DynamicPropertiesStore,
+    contract: &ProposalCreateContract,
+    order: &[i64],
 ) -> Result<ExecutionResult, ActuatorError> {
     let owner = require_owner(&contract.owner_address)?;
     let next_id = dyn_props
@@ -878,7 +915,7 @@ pub fn execute_proposal_create(
         approvals: Vec::new(),
         state: ProposalState::Pending as i32,
     };
-    proposals.put(next_id, &proposal)?;
+    proposals.put_new(next_id, &proposal, order)?;
     dyn_props.put_long(dynamic_properties_keys::LATEST_PROPOSAL_NUM, next_id);
 
     Ok(ExecutionResult::default())

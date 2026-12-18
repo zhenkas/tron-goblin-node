@@ -160,6 +160,7 @@ fn hello_message_envelope_round_trips() {
         node_type: 1,
         lowest_block_num: 0,
         code_version: b"4.8.2".to_vec(),
+        pq_auth_sig: None,
     };
     let payload = hello.encode_to_vec();
     let wire = encode_envelope(MessageType::P2pHello, &payload);

@@ -23,6 +23,7 @@ pub const FORMAT: u32 = 2;
 pub const PROFILE: &[u8] = b"tron-assist-v3/deltas-before-hash-ret-native-events-slot-ring";
 
 const PROPERTIES: u32 = tron_chainbase::UndoStoreId::DynProps as u32;
+const ACCOUNTS: u32 = tron_chainbase::UndoStoreId::Accounts as u32;
 const SLOT_RING: &[u8] = b"BLOCK_FILLED_SLOTS";
 const SLOT_RING_POSITION: &[u8] = b"BLOCK_FILLED_SLOTS_INDEX";
 
@@ -31,10 +32,23 @@ const SLOT_RING_POSITION: &[u8] = b"BLOCK_FILLED_SLOTS_INDEX";
 /// node's history started: the position of its cursor is arbitrary, and so is
 /// the place of each slot around it. What the chain reads from the ring is the
 /// number of filled slots, so the ring is compared by that number and its
-/// cursor is not compared at all. Everything else is compared as stored.
+/// cursor is not compared at all.
+///
+/// An account row is the other: with balances of issued assets kept in their
+/// own store, the reference node writes the row without them, yet a row taken
+/// from a published snapshot can still carry such a balance inline (seen in
+/// the snapshot of 2026-12-11, block 88758104). Both forms read the same, so
+/// a row marked as optimized is compared without its inline balances; the
+/// balances themselves are compared as rows of their own store.
+/// Everything else is compared as stored.
 pub fn comparable<'a>(store: u32, key: &[u8], value: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
     let value = value?;
-    Some(if store != PROPERTIES {
+    Some(if store == ACCOUNTS {
+        match account_without_inline_assets(value) {
+            Some(row) => Cow::Owned(row),
+            None => Cow::Borrowed(value),
+        }
+    } else if store != PROPERTIES {
         Cow::Borrowed(value)
     } else if key == SLOT_RING_POSITION {
         // Present, with nothing to compare.
@@ -45,6 +59,68 @@ pub fn comparable<'a>(store: u32, key: &[u8], value: Option<&'a [u8]>) -> Option
     } else {
         Cow::Borrowed(value)
     })
+}
+
+/// The bytes of an account row with its inline asset balances (fields 6 and
+/// 56) cut out, when the row is marked optimized (field 60) and has any.
+/// Every other byte is kept as stored, so nothing else about the row's
+/// encoding is forgiven. `None`: nothing to cut, or not a readable row.
+fn account_without_inline_assets(row: &[u8]) -> Option<Vec<u8>> {
+    const ASSET: u64 = 6;
+    const ASSET_V2: u64 = 56;
+    const ASSET_OPTIMIZED: u64 = 60;
+    fn varint(row: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *row.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut optimized = false;
+    let mut at = 0;
+    while at < row.len() {
+        let start = at;
+        let tag = varint(row, &mut at)?;
+        let field = tag >> 3;
+        match tag & 7 {
+            0 => {
+                let value = varint(row, &mut at)?;
+                if field == ASSET_OPTIMIZED {
+                    optimized = value != 0;
+                }
+            }
+            1 => at = at.checked_add(8)?,
+            2 => {
+                let len = usize::try_from(varint(row, &mut at)?).ok()?;
+                at = at.checked_add(len)?;
+                if field == ASSET || field == ASSET_V2 {
+                    cut.push((start, at));
+                }
+            }
+            5 => at = at.checked_add(4)?,
+            _ => return None,
+        }
+        if at > row.len() {
+            return None;
+        }
+    }
+    if !optimized || cut.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row.len());
+    let mut from = 0;
+    for (start, end) in cut {
+        out.extend_from_slice(&row[from..start]);
+        from = end;
+    }
+    out.extend_from_slice(&row[from..]);
+    Some(out)
 }
 
 /// The transmitted form: the same block without the local prior values.
@@ -93,6 +169,40 @@ pub fn block_digest(block: &BlockBundle) -> Vec<u8> {
 /// count comes first.
 pub fn before_digest<'a>(
     entries: impl ExactSizeIterator<Item = (u32, &'a [u8], Option<&'a [u8]>)>,
+) -> Vec<u8> {
+    before_digest_by(entries, comparable)
+}
+
+/// The hash as records written before account rows were compared without
+/// their inline balances carry it: account rows enter as stored.
+fn before_digest_as_first_recorded(block: &BlockBundle) -> Vec<u8> {
+    fn as_stored<'a>(store: u32, key: &[u8], value: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
+        if store == ACCOUNTS {
+            value.map(Cow::Borrowed)
+        } else {
+            comparable(store, key, value)
+        }
+    }
+    before_digest_by(
+        block
+            .deltas
+            .iter()
+            .map(|d| (d.store, d.key.as_slice(), d.before.as_deref())),
+        as_stored,
+    )
+}
+
+/// Whether the prior values a block carries are the ones its hash names. A
+/// record kept from before the account rule still proves itself by the hash
+/// it was written with.
+pub fn before_digest_holds(block: &BlockBundle) -> bool {
+    before_digest_of(block) == block.before_digest
+        || before_digest_as_first_recorded(block) == block.before_digest
+}
+
+fn before_digest_by<'a>(
+    entries: impl ExactSizeIterator<Item = (u32, &'a [u8], Option<&'a [u8]>)>,
+    comparable: impl Fn(u32, &[u8], Option<&'a [u8]>) -> Option<Cow<'a, [u8]>>,
 ) -> Vec<u8> {
     let mut hash = twox_hash::XxHash64::with_seed(0);
     hash.write(&(entries.len() as u64).to_be_bytes());
@@ -226,7 +336,7 @@ pub fn verify_block(block: &BlockBundle, network: &[u8], profile: &[u8], max: us
         return Err("malformed replication block identity".into());
     }
     if block.preimages {
-        if before_digest_of(block) != block.before_digest {
+        if !before_digest_holds(block) {
             return Err("replication block prior values differ from their hash".into());
         }
     } else if block.deltas.iter().any(|d| d.before.is_some()) {

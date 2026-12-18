@@ -635,10 +635,28 @@ pub fn withdraw_reward(
     dyn_props: &DynamicPropertiesStore,
     reward_vi: Option<&RewardViStore>,
 ) -> Result<i64, StoreError> {
+    withdraw_reward_seen_with(address, accounts, delegation, dyn_props, reward_vi, None)
+}
+
+fn withdraw_reward_seen_with(
+    address: &Address,
+    accounts: &AccountStore,
+    delegation: &DelegationStore,
+    dyn_props: &DynamicPropertiesStore,
+    reward_vi: Option<&RewardViStore>,
+    in_flight_balance: Option<i64>,
+) -> Result<i64, StoreError> {
     let Some(mut account) = accounts.get(address)? else {
         return Ok(0);
     };
-    let paid = settle_reward(address, &mut account, delegation, dyn_props, reward_vi)?;
+    let paid = settle_reward_seen_with(
+        address,
+        &mut account,
+        delegation,
+        dyn_props,
+        reward_vi,
+        in_flight_balance,
+    )?;
     if paid > 0 {
         accounts.put(address, &account)?;
     }
@@ -658,6 +676,23 @@ pub fn settle_reward(
     delegation: &DelegationStore,
     dyn_props: &DynamicPropertiesStore,
     reward_vi: Option<&RewardViStore>,
+) -> Result<i64, StoreError> {
+    settle_reward_seen_with(address, account, delegation, dyn_props, reward_vi, None)
+}
+
+/// [`settle_reward`] with the balance the recorded account snapshot carries.
+/// java's TVM entry point snapshots `repository.getAccount(address)`, the
+/// in-flight account, whose balance already includes TRX the contract
+/// received earlier in the transaction; the account store row does not until
+/// the transaction commits. `None` keeps the row's balance (the actuator
+/// path, which snapshots the stored account).
+fn settle_reward_seen_with(
+    address: &Address,
+    account: &mut tron_proto::Account,
+    delegation: &DelegationStore,
+    dyn_props: &DynamicPropertiesStore,
+    reward_vi: Option<&RewardViStore>,
+    in_flight_balance: Option<i64>,
 ) -> Result<i64, StoreError> {
     use tron_proto::Account;
 
@@ -730,7 +765,10 @@ pub fn settle_reward(
     // it was read on entry (`setAccountVote(endCycle, address,
     // accountCapsule)` — the capsule fetched before any `adjustAllowance`),
     // not just its votes; only the votes are read back later (step 1).
-    let snapshot: Account = account.clone();
+    let mut snapshot: Account = account.clone();
+    if let Some(balance) = in_flight_balance {
+        snapshot.balance = balance;
+    }
     account.allowance = account.allowance.saturating_add(paid);
     delegation.set_begin_cycle(address, end_cycle);
     delegation.set_end_cycle(address, end_cycle + 1);
@@ -769,10 +807,24 @@ pub fn withdraw_reward_tvm(
     dyn_props: &DynamicPropertiesStore,
     reward_vi: Option<&RewardViStore>,
 ) -> Result<i64, StoreError> {
+    withdraw_reward_tvm_in_flight(address, accounts, delegation, dyn_props, reward_vi, None)
+}
+
+/// [`withdraw_reward_tvm`] recording the account snapshot with the balance
+/// java's in-flight `Repository` holds for the account (see
+/// [`settle_reward_seen_with`]).
+pub fn withdraw_reward_tvm_in_flight(
+    address: &Address,
+    accounts: &AccountStore,
+    delegation: &DelegationStore,
+    dyn_props: &DynamicPropertiesStore,
+    reward_vi: Option<&RewardViStore>,
+    in_flight_balance: Option<i64>,
+) -> Result<i64, StoreError> {
     if dyn_props.get_long(ALLOW_TVM_VOTE_KEY).unwrap_or(0) == 0 {
         return Ok(0);
     }
-    withdraw_reward(address, accounts, delegation, dyn_props, reward_vi)
+    withdraw_reward_seen_with(address, accounts, delegation, dyn_props, reward_vi, in_flight_balance)
 }
 
 /// [`withdraw_reward_tvm`] for a contract created in the current transaction
@@ -785,10 +837,22 @@ pub fn settle_reward_tvm(
     dyn_props: &DynamicPropertiesStore,
     reward_vi: Option<&RewardViStore>,
 ) -> Result<i64, StoreError> {
+    settle_reward_tvm_in_flight(address, account, delegation, dyn_props, reward_vi, None)
+}
+
+/// [`settle_reward_tvm`] with the in-flight balance for the snapshot.
+pub fn settle_reward_tvm_in_flight(
+    address: &Address,
+    account: &mut tron_proto::Account,
+    delegation: &DelegationStore,
+    dyn_props: &DynamicPropertiesStore,
+    reward_vi: Option<&RewardViStore>,
+    in_flight_balance: Option<i64>,
+) -> Result<i64, StoreError> {
     if dyn_props.get_long(ALLOW_TVM_VOTE_KEY).unwrap_or(0) == 0 {
         return Ok(0);
     }
-    settle_reward(address, account, delegation, dyn_props, reward_vi)
+    settle_reward_seen_with(address, account, delegation, dyn_props, reward_vi, in_flight_balance)
 }
 
 /// Read the Vi-accumulator value for `(cycle, witness)` and decode it

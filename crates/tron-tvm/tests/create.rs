@@ -691,6 +691,20 @@ fn top_level_create_writes_contract_row_and_marks_account() {
 /// salt 0. `prefund` puts an account at the child's address beforehand.
 /// Returns the stores, the factory, the child address and the root tx id.
 fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21], [u8; 32]) {
+    run_create2_factory_around(prefund, |_| Vec::new(), |_| Vec::new(), Account::default())
+}
+
+/// [`run_create2_factory`] with factory code before (`prelude`) and after
+/// (`epilogue`, entered with the child's address on the stack) the CREATE2;
+/// both are given the child's address. `factory_holdings` supplies the
+/// factory's balance and TRC-10. The head block is at 1_700_000_000_000 with
+/// the mainnet account-creation switches on.
+fn run_create2_factory_around(
+    prefund: Option<Account>,
+    prelude: impl Fn(&[u8; 21]) -> Vec<u8>,
+    epilogue: impl Fn(&[u8; 21]) -> Vec<u8>,
+    factory_holdings: Account,
+) -> (VmStores, [u8; 21], [u8; 21], [u8; 32]) {
     use tron_proto::TriggerSmartContract;
     use tron_tvm::execute::execute_trigger_with_trace_tx_id;
 
@@ -709,9 +723,21 @@ fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21
     // Child init code: PUSH1 1, PUSH1 0, RETURN → returns mem[0..1] = [0x00].
     let child_init: [u8; 5] = [0x60, 0x01, 0x60, 0x00, 0xf3];
 
-    // Factory runtime: MSTORE the 5-byte child init at mem[27..32], then
-    // CREATE2(value=0, offset=27, length=5, salt=0); STOP.
-    let factory_runtime = vec![
+    stores.dynamic_properties.put_long(b"ALLOW_MULTI_SIGN", 1);
+    stores.dynamic_properties.put_long(b"ALLOW_TVM_SOLIDITY_059", 1);
+    stores.dynamic_properties.put_long(b"ALLOW_TVM_TRANSFER_TRC10", 1);
+    stores.dynamic_properties.save_latest_block_header_timestamp(1_700_000_000_000);
+
+    let mut factory = [0u8; 21];
+    factory[0] = 0x41;
+    factory[1..].fill(0xbb);
+    let child = tron_create2(&factory, [0u8; 32], &child_init);
+
+    // Factory runtime: the prelude, then MSTORE the 5-byte child init at
+    // mem[27..32] and CREATE2(value=0, offset=27, length=5, salt=0), then the
+    // epilogue; STOP.
+    let mut factory_runtime = prelude(&child);
+    factory_runtime.extend_from_slice(&[
         0x64, child_init[0], child_init[1], child_init[2], child_init[3], child_init[4], // PUSH5 child_init
         0x60, 0x00, // PUSH1 0
         0x52, // MSTORE
@@ -720,8 +746,9 @@ fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21
         0x60, 0x1b, // PUSH1 27 (offset)
         0x60, 0x00, // PUSH1 0  (value)
         0xf5, // CREATE2
-        0x00, // STOP
-    ];
+    ]);
+    factory_runtime.extend_from_slice(&epilogue(&child));
+    factory_runtime.push(0x00); // STOP
 
     // Caller (EOA) with balance.
     let mut caller = [0u8; 21];
@@ -740,9 +767,6 @@ fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21
         .unwrap();
 
     // Pre-install the factory as a contract account with its runtime code.
-    let mut factory = [0u8; 21];
-    factory[0] = 0x41;
-    factory[1..].fill(0xbb);
     let factory_addr = Address::from_raw(factory);
     let factory_code_hash = tron_crypto::hash::keccak256(&factory_runtime);
     stores
@@ -751,11 +775,10 @@ fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21
             &factory_addr,
             &Account {
                 address: factory.to_vec(),
-                balance: 0,
                 code: factory_runtime.clone(),
                 code_hash: factory_code_hash.to_vec(),
                 r#type: tron_proto::AccountType::Contract as i32,
-                ..Default::default()
+                ..factory_holdings
             },
         )
         .unwrap();
@@ -764,7 +787,6 @@ fn run_create2_factory(prefund: Option<Account>) -> (VmStores, [u8; 21], [u8; 21
         .put(factory_addr.as_bytes(), &factory_runtime)
         .unwrap();
 
-    let child = tron_create2(&factory, [0u8; 32], &child_init);
     if let Some(mut account) = prefund {
         account.address = child.to_vec();
         stores.accounts.put(&Address::from_raw(child), &account).unwrap();
@@ -890,6 +912,232 @@ fn nested_create2_onto_an_existing_account_keeps_it_and_clears_acquired_delegati
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn nested_create2_onto_an_account_funded_earlier_in_the_same_transaction_keeps_it() {
+    // Mainnet block 88148288, tx d4f0f6c4…: 10 TRX go to the future contract
+    // address, then the same transaction CREATE2-deploys onto it. In java the
+    // transfer made a normal account (`createNormalAccount`: head-block
+    // create_time, default permissions) and `createContractImpl` found it
+    // there: `updateAccountType(Contract)` + `clearDelegatedResource()`.
+    let (stores, _factory, child, _tx_id) = run_create2_factory_around(
+        None,
+        |child| {
+            let mut code = vec![
+                0x60, 0x00, // PUSH1 0 (out size)
+                0x60, 0x00, // PUSH1 0 (out offset)
+                0x60, 0x00, // PUSH1 0 (in size)
+                0x60, 0x00, // PUSH1 0 (in offset)
+                0x62, 0x98, 0x96, 0x80, // PUSH3 10_000_000 (value)
+                0x73, // PUSH20 child
+            ];
+            code.extend_from_slice(&child[1..]);
+            code.extend_from_slice(&[
+                0x61, 0xff, 0xff, // PUSH2 gas
+                0xf1, // CALL
+                0x50, // POP
+            ]);
+            code
+        },
+        |_| Vec::new(),
+        Account { balance: 50_000_000, ..Default::default() },
+    );
+    let got = stores.accounts.get(&Address::from_raw(child)).unwrap().expect("child account");
+    assert_eq!(got.r#type, tron_proto::AccountType::Contract as i32);
+    assert_eq!(got.account_name, b"".to_vec(), "the normal account's (empty) name stays");
+    assert_eq!(got.balance, 10_000_000);
+    assert_eq!(got.create_time, 1_700_000_000_000, "stamped when the transfer created it");
+    assert_eq!(got.owner_permission.as_ref().map(|p| p.id), Some(0));
+    assert_eq!(got.active_permission.iter().map(|p| p.id).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        got.account_resource,
+        Some(Default::default()),
+        "clearDelegatedResource leaves an empty resource message"
+    );
+    assert_eq!(stores.code.get(&child).unwrap(), Some(vec![0x00]));
+}
+
+#[test]
+fn trc10_sent_to_a_contract_created_in_the_same_transaction_leaves_it_created_by_contract() {
+    // java's in-flight Repository already holds the new contract as
+    // `createAccount(addr, "CreatedByContract", Contract)` when a later
+    // CALLTOKEN in the same transaction credits it, so the credit creates
+    // nothing: no create_time, no permissions (mainnet accounts
+    // 410b6402fdb8… and 419cbad02d92…).
+    const TOKEN: &str = "1000001";
+    let mut holdings = Account::default();
+    holdings.asset_v2.insert(TOKEN.to_string(), 100);
+    let (stores, _factory, child, _tx_id) = run_create2_factory_around(
+        None,
+        |_| Vec::new(),
+        |_| {
+            vec![
+                // stack: child
+                0x60, 0x00, // PUSH1 0 (out size)
+                0x60, 0x00, // PUSH1 0 (out offset)
+                0x60, 0x00, // PUSH1 0 (in size)
+                0x60, 0x00, // PUSH1 0 (in offset)
+                0x62, 0x0f, 0x42, 0x41, // PUSH3 1_000_001 (token id)
+                0x60, 0x05, // PUSH1 5 (token value)
+                0x86, // DUP7 (child)
+                0x61, 0xff, 0xff, // PUSH2 gas
+                0xd0, // CALLTOKEN
+                0x50, // POP
+            ]
+        },
+        holdings,
+    );
+    let got = stores.accounts.get(&Address::from_raw(child)).unwrap().expect("child account");
+    let mut held = got.clone();
+    tron_chainbase::import_all_asset(&mut held);
+    assert_eq!(held.asset_v2.get(TOKEN).copied(), Some(5), "the transfer happened");
+    assert_eq!(got.r#type, tron_proto::AccountType::Contract as i32);
+    assert_eq!(got.account_name, b"CreatedByContract".to_vec());
+    assert_eq!(got.create_time, 0);
+    assert_eq!(got.owner_permission, None);
+    assert!(got.active_permission.is_empty());
+    assert_eq!(got.account_resource, None);
+}
+
+#[test]
+fn value_sent_to_the_address_of_a_reverted_create2_makes_a_normal_account() {
+    // The child's init code reverts, so java never commits the create's
+    // deposit; the transfer that follows creates an ordinary account there.
+    // Our record of the attempted create must not turn it into a contract.
+    use tron_proto::TriggerSmartContract;
+    use tron_tvm::execute::execute_trigger_with_trace_tx_id;
+
+    let stores = fresh_stores_with_contracts();
+    for key in [&b"ALLOW_TVM_CONSTANTINOPLE"[..], b"ALLOW_TVM_ISTANBUL", b"ALLOW_MULTI_SIGN", b"ALLOW_TVM_SOLIDITY_059"] {
+        stores.dynamic_properties.put_long(key, 1);
+    }
+    stores.dynamic_properties.save_latest_block_header_timestamp(1_700_000_000_000);
+
+    // Child init: PUSH1 0 PUSH1 0 REVERT.
+    let child_init: [u8; 5] = [0x60, 0x00, 0x60, 0x00, 0xfd];
+    let mut factory = [0u8; 21];
+    factory[0] = 0x41;
+    factory[1..].fill(0xbc);
+    let child = tron_create2(&factory, [0u8; 32], &child_init);
+
+    let mut runtime = vec![
+        0x64, child_init[0], child_init[1], child_init[2], child_init[3], child_init[4], // PUSH5 child_init
+        0x60, 0x00, 0x52, // MSTORE at 0
+        0x60, 0x00, 0x60, 0x05, 0x60, 0x1b, 0x60, 0x00, // salt, length, offset, value
+        0xf5, // CREATE2 (fails)
+        0x50, // POP
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, // out size, out offset, in size, in offset
+        0x60, 0x07, // PUSH1 7 (value)
+        0x73, // PUSH20 child
+    ];
+    runtime.extend_from_slice(&child[1..]);
+    runtime.extend_from_slice(&[0x61, 0xff, 0xff, 0xf1, 0x50, 0x00]); // PUSH2 gas, CALL, POP, STOP
+
+    let mut caller = [0u8; 21];
+    caller[0] = 0x41;
+    caller[1..].fill(0xa3);
+    stores
+        .accounts
+        .put(
+            &Address::from_raw(caller),
+            &Account { address: caller.to_vec(), balance: 1_000_000_000, ..Default::default() },
+        )
+        .unwrap();
+    stores
+        .accounts
+        .put(
+            &Address::from_raw(factory),
+            &Account {
+                address: factory.to_vec(),
+                balance: 1_000,
+                r#type: tron_proto::AccountType::Contract as i32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    stores.code.put(&factory, &runtime).unwrap();
+
+    let trigger = TriggerSmartContract {
+        owner_address: caller.to_vec(),
+        contract_address: factory.to_vec(),
+        ..Default::default()
+    };
+    let (outcome, _traces, _pen) = execute_trigger_with_trace_tx_id(
+        &stores,
+        VmBlockEnv { block_number: 1, block_timestamp_ms: 0, ..Default::default() },
+        &trigger,
+        2_000_000,
+        [0x7e; 32],
+    );
+    assert!(matches!(outcome, VmOutcome::Success { .. }), "got {outcome:?}");
+
+    let got = stores.accounts.get(&Address::from_raw(child)).unwrap().expect("funded account");
+    assert_eq!(got.balance, 7);
+    assert_eq!(got.r#type, tron_proto::AccountType::Normal as i32);
+    assert_eq!(got.account_name, b"".to_vec());
+    assert_eq!(got.create_time, 1_700_000_000_000);
+    assert!(got.owner_permission.is_some());
+    assert!(
+        stores.contracts.as_ref().unwrap().get(&Address::from_raw(child)).unwrap().is_none(),
+        "no contract row for a create that reverted"
+    );
+}
+
+#[test]
+fn a_contract_that_is_only_called_keeps_its_stored_account_row() {
+    // java `RepositoryImpl.commitAccountCache` stores created and changed
+    // accounts only. A store of an unchanged row is visible on mainnet: the
+    // row is rewritten in the asset-optimized form, which 857 old contract
+    // accounts called between blocks 87951963 and 88671735 do not have in
+    // java. Here the row is given a field order no encoder produces, so any
+    // store of it shows.
+    use tron_proto::TriggerSmartContract;
+    use tron_tvm::execute::execute_trigger_with_trace_tx_id;
+
+    let account_rows = mem();
+    let mut stores = fresh_stores_with_contracts();
+    stores.accounts = Arc::new(AccountStore::new(account_rows.clone()));
+
+    let mut caller = [0u8; 21];
+    caller[0] = 0x41;
+    caller[1..].fill(0xa3);
+    stores
+        .accounts
+        .put(
+            &Address::from_raw(caller),
+            &Account { address: caller.to_vec(), balance: 1_000_000_000, ..Default::default() },
+        )
+        .unwrap();
+
+    let mut contract = [0u8; 21];
+    contract[0] = 0x41;
+    contract[1..].fill(0xbd);
+    // address (field 3) first, then type = Contract (field 2).
+    let mut row = vec![0x1a, 21];
+    row.extend_from_slice(&contract);
+    row.extend_from_slice(&[0x10, 0x02]);
+    account_rows.put(&contract, &row).unwrap();
+    assert_eq!(
+        stores.accounts.get(&Address::from_raw(contract)).unwrap().map(|a| a.r#type),
+        Some(tron_proto::AccountType::Contract as i32)
+    );
+    stores.code.put(&contract, &[0x00]).unwrap(); // STOP
+
+    let trigger = TriggerSmartContract {
+        owner_address: caller.to_vec(),
+        contract_address: contract.to_vec(),
+        ..Default::default()
+    };
+    let (outcome, _traces, _pen) = execute_trigger_with_trace_tx_id(
+        &stores,
+        VmBlockEnv { block_number: 1, block_timestamp_ms: 0, ..Default::default() },
+        &trigger,
+        1_000_000,
+        [0x7f; 32],
+    );
+    assert!(matches!(outcome, VmOutcome::Success { .. }), "got {outcome:?}");
+    assert_eq!(account_rows.get(&contract).unwrap(), Some(row));
 }
 
 /// Regression (block 83,349,051): java-tron enforces NO contract-code-size

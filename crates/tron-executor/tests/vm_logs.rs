@@ -169,6 +169,7 @@ fn build_trigger_tx(
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, caller_priv).expect("sign tx");
     tx
@@ -334,6 +335,7 @@ fn vm_logs_are_empty_for_non_vm_contract() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign");
 

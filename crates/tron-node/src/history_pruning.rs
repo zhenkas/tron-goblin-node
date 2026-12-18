@@ -142,15 +142,27 @@ impl HistoryPruner {
                 return Err("invalid history anchor".into());
             }
             let height = i64::from_be_bytes(raw[..8].try_into().unwrap());
-            let canonical = BlockIndexStore::new(stores.index.clone())
-                .get(height)
-                .map_err(err)?;
-            if canonical.as_bytes().as_slice() != &raw[8..] {
-                return Err("history metadata belongs to a different canonical chain".into());
-            }
             let head = DynamicPropertiesStore::new(stores.props.clone())
                 .latest_block_header_number()
                 .ok_or("missing head")?;
+            // A state put back to an earlier block of the same chain (a
+            // snapshot imported under the kept history) has no block at the
+            // anchor yet. The firehose log, kept because it agrees with the
+            // chain head, still names the block it holds there.
+            let canonical = if height > head {
+                writer.logged_ahead(height).ok_or(
+                    "history anchor is above the chain head and the firehose log does not confirm it",
+                )?
+            } else {
+                BlockIndexStore::new(stores.index.clone())
+                    .get(height)
+                    .map_err(err)?
+                    .as_bytes()
+                    .to_vec()
+            };
+            if canonical.as_slice() != &raw[8..] {
+                return Err("history metadata belongs to a different canonical chain".into());
+            }
             if floor > head.saturating_sub(CONSENSUS_MIN_BLOCKS as i64 - 1).max(1) {
                 return Err("persisted history floor violates the consensus reserve".into());
             }
@@ -798,6 +810,86 @@ mod tests {
                     .is_err()
             );
         }
+    }
+    /// The state was put back to an earlier block of the same chain, below the
+    /// recorded anchor. The kept firehose log vouches for the anchor; without
+    /// it, or with another block there, the metadata is refused as before.
+    #[test]
+    fn anchor_above_a_put_back_head_is_checked_against_the_kept_log() {
+        let s = stores();
+        let dir = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| {
+            Arc::new(
+                FirehoseWriter::open(
+                    dir,
+                    u64::MAX,
+                    s.blocks.clone(),
+                    s.index.clone(),
+                    s.ret.clone(),
+                    s.props.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let props = DynamicPropertiesStore::new(s.props.clone());
+        let mut anchor_id = None;
+        {
+            let w = open(dir.path());
+            for h in 65538..=65545i64 {
+                let (id, _) = add_block(&s, h, 0, false);
+                props.save_latest_block_header_number(h);
+                let block = BlockStore::new(s.blocks.clone()).get(&id).unwrap();
+                w.on_block_applied(&block, &id, &tron_proto::TransactionRet::default())
+                    .unwrap();
+                if h == 65544 {
+                    anchor_id = Some(id);
+                }
+            }
+        }
+        let anchor_id = anchor_id.unwrap();
+        // Put the state back: head 65540, nothing above it in the stores.
+        props.save_latest_block_header_number(65540);
+        props.save_latest_solidified_block_num(65540);
+        for h in 65541..=65545i64 {
+            s.index.delete(&h.to_be_bytes()).unwrap();
+        }
+        let config = HistoryPruningConfig {
+            retain_blocks: 65536,
+            batch_blocks: 2,
+            ..Default::default()
+        };
+        let meta_with = |id: &[u8]| {
+            let meta = mem();
+            meta.put(b"floor", &5i64.to_be_bytes()).unwrap();
+            meta.put(b"anchor", &[65544i64.to_be_bytes().as_slice(), id].concat())
+                .unwrap();
+            meta
+        };
+        let kept = open(dir.path());
+        let p = HistoryPruner::from_parts(
+            config.clone(),
+            s.clone(),
+            meta_with(anchor_id.as_bytes()),
+            kept.clone(),
+        )
+        .unwrap();
+        assert_eq!(p.control.floor(), 5);
+        assert!(
+            HistoryPruner::from_parts(config.clone(), s.clone(), meta_with(&[9u8; 32]), kept)
+                .is_err(),
+            "another block at the anchor"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            HistoryPruner::from_parts(
+                config,
+                s.clone(),
+                meta_with(anchor_id.as_bytes()),
+                open(empty.path())
+            )
+            .is_err(),
+            "no log to confirm the anchor"
+        );
     }
     #[test]
     fn failed_floor_persistence_never_authorizes_deletion() {

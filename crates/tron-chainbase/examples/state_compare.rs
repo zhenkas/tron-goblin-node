@@ -6,8 +6,10 @@
 //! physical layout (inline or split) does not matter. With `--journal DIR --after H` the
 //! assisted-sync journal is used to read every store as it was right after block H.
 //!
-//!   state_compare digest --db DIR --out FILE [--journal DIR --after H] [--stores a,b] [--bits 12]
+//!   state_compare digest --db DIR --out FILE [--journal DIR --after H | --against-rewound] [--stores a,b] [--bits 12]
 //!   state_compare bucket --db DIR --pick CLASS:N[,CLASS:N] --out FILE [--full MAXLEN] [--journal DIR --after H]
+//!   state_compare rows   --db DIR --store NAME --prefix HEX --out FILE [--journal DIR --after H]
+//!   state_compare owner  --db DIR --prefix HEX16[,HEX16] --out FILE
 use prost::Message;
 use rocksdb::{Options, DB};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,28 @@ struct Bundle {
     height: i64,
     #[prost(message, repeated, tag = "8")]
     deltas: Vec<Delta>,
+    /// Set in a node's own records: every delta carries the value it replaced.
+    #[prost(bool, tag = "16")]
+    preimages: bool,
+}
+
+/// A journal file: marker, codec byte (0 plain, 1 zlib), then the encoded block.
+fn unpack(bytes: &[u8]) -> Result<Bundle> {
+    let body = bytes.strip_prefix(b"TAJ2").ok_or("journal record of another format")?;
+    let (codec, body) = body.split_first().ok_or("truncated journal record")?;
+    let bundle = match codec {
+        0 => Bundle::decode(body)?,
+        1 => {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(body), &mut raw)?;
+            Bundle::decode(raw.as_slice())?
+        }
+        _ => return Err("unknown journal record codec".into()),
+    };
+    if !bundle.preimages {
+        return Err(format!("journal record {} carries no prior values", bundle.height).into());
+    }
+    Ok(bundle)
 }
 
 /// Stores that hold blocks, caches or node-local bookkeeping rather than chain state.
@@ -64,6 +88,8 @@ fn overrides(journal: &Path, after: i64) -> Result<Overrides> {
         let height = path
             .file_name()
             .and_then(|n| n.to_str())
+            // Records of replaced branches are kept beside the canonical ones.
+            .filter(|n| !n.ends_with(".prior.pb"))
             .and_then(|n| n.split('.').next())
             .and_then(|n| n.parse::<i64>().ok());
         if let Some(height) = height.filter(|h| *h > after) {
@@ -82,7 +108,7 @@ fn overrides(journal: &Path, after: i64) -> Result<Overrides> {
             return Err(format!("journal gap at {expect}").into());
         }
         expect += 1;
-        let bundle = Bundle::decode(fs::read(path)?.as_slice())?;
+        let bundle = unpack(&fs::read(path)?)?;
         if bundle.height != *height {
             return Err("journal file height differs from its name".into());
         }
@@ -296,6 +322,30 @@ fn accounts(db: &Path, overrides: &Overrides, sink: &mut Sink) -> Result<()> {
     Ok(())
 }
 
+/// Properties that describe one node's own bookkeeping, not the chain: the
+/// write cursor of the filled-slots ring depends on where the node started.
+const NODE_LOCAL_PROPERTIES: &[&[u8]] = &[b"BLOCK_FILLED_SLOTS_INDEX"];
+/// Properties the journal does not carry, so they cannot be read "as of" an
+/// earlier block; left out whenever a journal is applied.
+const UNJOURNALED_PROPERTIES: &[&[u8]] = &[b"LATEST_SOLIDIFIED_BLOCK_NUM"];
+
+/// A `<cycle>-<address>-account-vote` row is the voter's account as the node
+/// held it in memory when rewards were settled. Whether that copy carried
+/// TRC-10 balances inline, and in which order, depends on what a java node
+/// happened to have loaded and not yet flushed (inline entries are moved to the
+/// account-asset store when an account reaches disk), so two java nodes can
+/// differ here. The maps and the layout flag are left out, as for account rows;
+/// the balances themselves are compared through the account classes.
+fn voter_snapshot(value: &[u8]) -> Result<Vec<u8>> {
+    let mut kept = Vec::with_capacity(value.len());
+    for (number, wire, whole, _) in fields(value)? {
+        if !matches!((number, wire), (6, 2) | (56, 2) | (60, 0)) {
+            kept.extend_from_slice(&value[whole]);
+        }
+    }
+    Ok(kept)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -311,6 +361,27 @@ fn main() -> Result<()> {
         (None, None) => Overrides::new(),
         _ => return Err("--journal and --after go together".into()),
     };
+    if mode == "owner" {
+        // Which contracts own storage rows with these 16-byte key prefixes
+        // (hex, comma separated)? The prefix is the first half of
+        // keccak256(address) or, for a CREATE2 contract, keccak256(address ++ trx_hash).
+        let wanted: HashSet<Vec<u8>> = flag("--prefix").ok_or("--prefix HEX[,HEX] required")?
+            .split(',').map(hex::decode).collect::<std::result::Result<_, _>>()?;
+        let store = open(&db, "contract")?;
+        let mut file = std::io::BufWriter::new(fs::File::create(&out)?);
+        for item in store.iterator(rocksdb::IteratorMode::Start) {
+            let (key, value) = item?;
+            let trx_hash = fields(&value)?.into_iter().find(|f| f.0 == 10 && f.1 == 2)
+                .map(|f| value[f.3].to_vec()).unwrap_or_default();
+            let mut seed = key.to_vec();
+            seed.extend_from_slice(&trx_hash);
+            let hash = tron_crypto::hash::keccak256(&seed);
+            if wanted.contains(&hash[..16]) {
+                writeln!(file, "{} {} trx_hash={}", hex::encode(&hash[..16]), hex::encode(&key), hex::encode(&trx_hash))?;
+            }
+        }
+        return Ok(file.flush()?);
+    }
     if mode == "rows" {
         // Raw rows of one store under a key prefix, as of the target height.
         let name = flag("--store").ok_or("--store required")?;
@@ -371,6 +442,25 @@ fn main() -> Result<()> {
         let started = std::time::Instant::now();
         if name == "account" {
             accounts(&db, &overrides, &mut sink)?;
+        } else if name == "delegation" {
+            scan(&db, name, &overrides, |key, value| {
+                if key.ends_with(b"-account-vote") {
+                    sink.add(name, key, &voter_snapshot(value)?);
+                } else {
+                    sink.add(name, key, value);
+                }
+                Ok(())
+            })?;
+        } else if name == "properties" {
+            // `--against-rewound` on the side read as it is: leave out what
+            // the rewound side cannot show, so the two digests are comparable.
+            let rewound = !overrides.is_empty() || args.iter().any(|a| a == "--against-rewound");
+            scan(&db, name, &overrides, |key, value| {
+                if !NODE_LOCAL_PROPERTIES.contains(&key) && !(rewound && UNJOURNALED_PROPERTIES.contains(&key)) {
+                    sink.add(name, key, value);
+                }
+                Ok(())
+            })?;
         } else {
             scan(&db, name, &overrides, |key, value| { sink.add(name, key, value); Ok(()) })?;
         }

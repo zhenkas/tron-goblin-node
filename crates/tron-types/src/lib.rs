@@ -13,6 +13,7 @@
 pub mod account_state_root;
 pub mod block_id;
 pub mod block_validate;
+pub mod chain;
 pub mod genesis;
 pub mod resource;
 pub mod strict_math;
@@ -40,12 +41,14 @@ pub use account_state_root::{
 };
 pub use block_id::{block_id_from_block, block_id_from_header_raw, BlockId, BlockIdError};
 pub use block_validate::{
-    block_raw_hash, sign_block, verify_parent_link, verify_tx_trie_root, verify_tx_trie_root_raw,
-    verify_witness_signature, BlockValidateError,
+    block_raw_hash, sign_block, verify_block_signature, verify_parent_link, verify_tx_trie_root,
+    verify_tx_trie_root_raw, verify_witness_signature, BlockValidateError, PqBlockRules,
 };
 pub use strict_math::strict_pow;
+pub use chain::{blackhole_address, chain, genesis_witnesses, set_chain, Chain};
 pub use genesis::{
-    build_genesis_block, genesis_block_id, mainnet_inputs, mainnet_witnesses, GenesisAsset,
+    build_genesis_block, genesis_block_id, mainnet_inputs, mainnet_witnesses, nile_inputs,
+    nile_witnesses, GenesisAsset,
     GenesisInputs, GenesisWitness, GENESIS_OWNER_ADDRESS, MAINNET_ASSETS, MAINNET_PARENT_HASH,
     MAINNET_WITNESS_QUOTE,
 };

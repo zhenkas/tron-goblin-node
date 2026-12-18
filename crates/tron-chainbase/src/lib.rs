@@ -68,7 +68,7 @@ pub use stores::{
     comparator_for_store, market_order_price_comparator, DynamicPropertiesStore, ExchangeStore, ExchangeV2Store,
     IncrementalMerkleTreeStore, MarketAccountStore, MarketOrderStore, MarketPairPriceToOrderStore,
     MarketPairToPriceStore, MARKET_ORDER_PRICE_COMPARATOR_NAME, MARKET_PAIR_PRICE_TO_ORDER_DB_NAME,
-    NullifierStore, PbftSignDataStore, ProposalStore, RecentBlockStore, RecentTransactionStore,
+    NullifierStore, PbftSignDataStore, ProposalStore, proposal_parameter_order, RecentBlockStore, RecentTransactionStore,
     RewardViStore, SectionBloomStore, StorageRowStore, StoreError, StoredTransaction,
     TransactionCacheStore, TransactionHistoryStore, TransactionRetStore, TransactionStore, TreeBlockIndexStore,
     UndoEntry, UndoStoreId, VotesStore, WitnessScheduleStore, WitnessStore, ZkProofStore, DEFAULT_BROKERAGE, REMARK,

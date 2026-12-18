@@ -131,6 +131,7 @@ fn build_state_with_n_outputs(output_count: usize) -> (RpcState, [u8; 32]) {
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let block = Block {
         block_header: Some(BlockHeader {
@@ -142,6 +143,7 @@ fn build_state_with_n_outputs(output_count: usize) -> (RpcState, [u8; 32]) {
                 ..Default::default()
             }),
             witness_signature: vec![],
+            pq_auth_sig: None,
         }),
         transactions: vec![tx],
     };

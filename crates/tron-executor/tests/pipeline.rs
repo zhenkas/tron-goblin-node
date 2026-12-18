@@ -86,6 +86,7 @@ fn empty_block(num: i64) -> Block {
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     }

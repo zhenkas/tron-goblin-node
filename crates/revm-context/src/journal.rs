@@ -237,11 +237,18 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
 
     #[inline]
     fn tron_account_created_locally(&self, address: Address) -> bool {
-        self.inner
-            .state
-            .get(&address)
-            .map(|a| a.is_created_locally())
-            .unwrap_or(false)
+        self.inner.cfg.tron_top_level_deploy == Some(address)
+            || self
+                .inner
+                .state
+                .get(&address)
+                .map(|a| a.is_created_locally())
+                .unwrap_or(false)
+    }
+
+    #[inline]
+    fn set_tron_top_level_deploy(&mut self, address: Option<Address>) {
+        self.inner.cfg.tron_top_level_deploy = address;
     }
 
     #[inline]

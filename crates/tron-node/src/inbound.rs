@@ -109,6 +109,12 @@ impl InboundServer {
         }
     }
 
+    /// The p2p network this server answers for (`node.p2p.version`).
+    pub(crate) fn with_network_id(mut self, network_id: i32) -> Self {
+        self.network_id = network_id;
+        self
+    }
+
     #[cfg(feature = "private-network")]
     pub(crate) fn with_private_network(mut self, network_id: i32) -> Self {
         self.network_id = network_id;
@@ -245,9 +251,12 @@ pub(crate) async fn accept_loop(
         let _ = stream.set_nodelay(true);
         let server = server.clone();
         let mut conn_shutdown = shutdown.resubscribe();
+        // Counted here, in the one loop that also checks the cap: counted
+        // inside the spawned task, two sockets accepted back to back both
+        // passed the check before either task had run.
+        server.inbound.fetch_add(1, Ordering::Relaxed);
+        server.set_peer_gauge();
         tokio::spawn(async move {
-            server.inbound.fetch_add(1, Ordering::Relaxed);
-            server.set_peer_gauge();
             // Race the serve loop against shutdown. This task holds keepalive
             // timers and is not in the runtime's drained handle set, so without
             // a shutdown branch it would run into teardown and re-arm a timer
@@ -602,6 +611,7 @@ mod tests {
                     ..Default::default()
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
             transactions: Vec::new(),
         }
@@ -728,6 +738,46 @@ mod tests {
 
         drop(conn);
         drop(_sd_tx); // close shutdown channel → accept loop exits
+        accept.abort();
+    }
+
+    /// Sockets that arrive back to back must not get past the cap together:
+    /// the count is taken in the accept loop itself, before the connection's
+    /// task has had a chance to run.
+    #[tokio::test]
+    async fn connections_arriving_together_do_not_exceed_the_cap() {
+        const CAP: usize = 2;
+        let mut server = test_server();
+        Arc::get_mut(&mut server).unwrap().max_inbound = CAP;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_sd_tx, sd_rx) = tokio::sync::broadcast::channel::<()>(1);
+
+        // All sockets are connected (they sit in the listen backlog) before
+        // the accept loop takes its first one.
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let srv = server.clone();
+        let accept = tokio::spawn(async move { accept_loop(srv, listener, sd_rx).await });
+
+        // A refused socket is closed by the server: reading it ends. The ones
+        // let in stay open waiting for our Hello.
+        let mut refused = 0;
+        for client in &mut clients {
+            let mut byte = [0u8; 1];
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read(client, &mut byte),
+            )
+            .await;
+            if matches!(read, Ok(Ok(0)) | Ok(Err(_))) {
+                refused += 1;
+            }
+        }
+        assert_eq!(server.inbound.load(Ordering::Relaxed), CAP);
+        assert_eq!(refused, clients.len() - CAP);
         accept.abort();
     }
 

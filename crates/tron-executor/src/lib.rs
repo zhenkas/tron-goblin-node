@@ -63,7 +63,7 @@ use tron_proto::transaction::contract::ContractType;
 use tron_proto::{Block, Transaction};
 use tron_types::{
     block_id_from_block, recover_all_signers, recover_all_signers_with_id, verify_parent_link,
-    verify_tx_trie_root, verify_witness_signature, BlockId, BlockValidateError, TxWireInfo,
+    verify_tx_trie_root, BlockId, BlockValidateError, TxWireInfo,
 };
 use tron_crypto::address::Address;
 
@@ -885,6 +885,13 @@ struct VmSession {
     // the staking journal's `Delegation` reverser, the same dual mechanism the
     // votes / delegated-resource rows use.)
     delegation: Arc<SessionBackend>,
+    // A nested CREATE/CREATE2 writes the new contract's `SmartContract` row and
+    // its empty ABI row when the VM state is committed, and SELFDESTRUCT
+    // deletes them. java keeps both in the frame's repository, so a
+    // transaction that fails after the VM finished (the deploy cannot pay for
+    // storing its code) leaves neither behind.
+    contracts: Arc<SessionBackend>,
+    abi: Arc<SessionBackend>,
 }
 
 impl VmSession {
@@ -907,6 +914,8 @@ impl VmSession {
         delegated_resource_account_index: Option<Arc<dyn KvBackend>>,
         dyn_props: Arc<dyn KvBackend>,
         delegation: Arc<dyn KvBackend>,
+        contracts: Arc<dyn KvBackend>,
+        abi: Arc<dyn KvBackend>,
     ) -> Self {
         Self {
             accounts: Arc::new(SessionBackend::new(accounts)),
@@ -919,6 +928,8 @@ impl VmSession {
                 .map(|b| Arc::new(SessionBackend::new(b))),
             dyn_props: Arc::new(SessionBackend::new(dyn_props)),
             delegation: Arc::new(SessionBackend::new(delegation)),
+            contracts: Arc::new(SessionBackend::new(contracts)),
+            abi: Arc::new(SessionBackend::new(abi)),
         }
     }
 
@@ -936,6 +947,8 @@ impl VmSession {
         }
         self.dyn_props.commit()?;
         self.delegation.commit()?;
+        self.contracts.commit()?;
+        self.abi.commit()?;
         Ok(())
     }
 
@@ -955,6 +968,8 @@ impl VmSession {
         }
         self.dyn_props.revert();
         self.delegation.revert();
+        self.contracts.revert();
+        self.abi.revert();
     }
 }
 
@@ -2148,6 +2163,37 @@ pub(crate) fn commit_drained(
     Ok(())
 }
 
+/// Commit state writes that were not produced by executing a block here —
+/// a block's changes received from a trusted partner, or their reversal —
+/// through the SAME manifest boundary as an executed block.
+///
+/// There must be one writer of chain state. Manifests retained by the
+/// deferred-fsync path are replayed unconditionally at the next start; a
+/// second path writing the base stores directly leaves those older
+/// manifests behind, and the replay then puts older values over newer ones
+/// (head pointer and accounts of the retained blocks revert, everything
+/// else stays new). Going through `commit_drained` in its steady mode
+/// writes this change as the newest manifest, makes it durable, and clears
+/// every retained manifest after a full barrier — so nothing older can be
+/// replayed over it, and a crash at any point replays in order.
+pub fn commit_received_state(
+    stores: &[(
+        tron_chainbase::UndoStoreId,
+        Arc<dyn tron_chainbase::KvBackend>,
+        Vec<tron_chainbase::WriteOp>,
+    )],
+    checkpoint: &tron_chainbase::CheckPointV2,
+    state: &StateBackends,
+) -> Result<(), tron_chainbase::CheckpointError> {
+    commit_drained(stores, checkpoint, state, false)?;
+    // `commit_drained` returns early for an empty change; retained
+    // manifests must not outlive this point either way.
+    if !checkpoint.list()?.is_empty() {
+        flush_state_wals_and_clear_checkpoints(state, checkpoint)?;
+    }
+    Ok(())
+}
+
 /// Durability barrier for the deferred-fsync catch-up path: fsync every
 /// base store's WAL, THEN delete all retained cross-store manifests.
 ///
@@ -2572,6 +2618,23 @@ pub fn expected_block_signer(
     Ok(signer)
 }
 
+/// java `BlockCapsule.validateSignature` against current state: the block is
+/// signed by the key its producer's witness permission names — with ECDSA,
+/// or, on a chain that runs the post-quantum release, with an activated
+/// post-quantum scheme instead.
+pub fn verify_block_signer(block: &Block, state: &StateBackends) -> Result<(), BlockExecError> {
+    let expected = expected_block_signer(block, state)?;
+    let dp = DynamicPropertiesStore::new(state.dyn_props.clone());
+    let allowed = |scheme| dp.pq_scheme_allowed(scheme);
+    let rules = if tron_chainbase::fork::chain_knows_pq() {
+        tron_types::PqBlockRules::Known(&allowed)
+    } else {
+        tron_types::PqBlockRules::Unknown
+    };
+    tron_types::verify_block_signature(block, &expected, rules)?;
+    Ok(())
+}
+
 /// Pure executor logic — operates on whatever [`StateBackends`] is
 /// handed in. The top-level [`execute_block_inner`] dispatches here
 /// either against base backends directly (no undo) or against a
@@ -2619,8 +2682,7 @@ fn execute_block_logic(
         // `ALLOW_MULTI_SIGN` is on (mainnet), else the account key. Passing
         // `None` would demand the account key unconditionally and reject
         // every delegated cold/hot-key SR. See [`expected_block_signer`].
-        let expected = expected_block_signer(block, state)?;
-        verify_witness_signature(block, Some(&expected))?;
+        verify_block_signer(block, state)?;
     }
 
     // java 4.8.3, proposal 100: once strict ECDSA validation is active every
@@ -3991,6 +4053,7 @@ fn execute_one_tx_isolated(
             contract,
             ty,
             precomputed_signers,
+            &tx_id,
         ) {
             iso.revert();
             return TxResult {
@@ -4072,7 +4135,7 @@ fn execute_one_tx_isolated(
     // the SR proposal sets it). Both debit the contract owner's
     // balance (skipping silently when the owner account doesn't exist
     // — the shielded case) and burn; an uncoverable fee rejects the tx.
-    if tx.signature.len() > 1 {
+    if tron_chainbase::fork::total_signature_count(tx) > 1 {
         let fee = stores.dyn_props.multi_sign_fee();
         match charge_flat_fee(stores.accounts, stores.dyn_props, contract, ty, fee) {
             Ok(charged) => receipt.multi_sign_fee = charged,
@@ -4445,6 +4508,8 @@ fn execute_vm_tx(
         view.delegated_resource_account_index.clone(),
         view.dyn_props.clone(),
         view.delegation.clone(),
+        view.contracts.clone(),
+        view.abi.clone(),
     );
 
     let vm_stores = tron_tvm::execute::VmStores {
@@ -4484,9 +4549,10 @@ fn execute_vm_tx(
             .block_index
             .as_ref()
             .map(|b| Arc::new(BIS::new(b.clone() as _))),
-        // ContractStore lets the v1/v2 storage-key layout selector
-        // read SmartContract.version. Read-only from the VM.
-        contracts: Some(Arc::new(ConS::new(view.contracts.clone() as _))),
+        // ContractStore lets the v1/v2 storage-key layout selector read
+        // SmartContract.version; a nested deploy writes its row through it.
+        // Routed through the inner session so a failed transaction drops it.
+        contracts: Some(Arc::new(ConS::new(vm_session.contracts.clone() as _))),
         // VotesStore feeds the VOTEWITNESS opcode bridge, which DOES
         // write (the corresponding `accounts` row plus the votes
         // row). Routed through the inner session so a reverted VM
@@ -4498,9 +4564,9 @@ fn execute_vm_tx(
             .reward_vi
             .as_ref()
             .map(|b| Arc::new(tron_chainbase::RewardViStore::new(b.clone()))),
-        // abi: only deleted (SELFDESTRUCT cleanup) — routed through the
-        // per-tx session like `contracts`, so a failed tx reverts it.
-        abi: Some(Arc::new(tron_chainbase::AbiStore::new(view.abi.clone()))),
+        // abi: written empty for a nested deploy, deleted by SELFDESTRUCT —
+        // through the inner session like `contracts`.
+        abi: Some(Arc::new(tron_chainbase::AbiStore::new(vm_session.abi.clone() as _))),
     };
 
     // `block_number` / `block_timestamp_ms` are the EXECUTING block's (passed

@@ -69,6 +69,7 @@ async fn spawn_server() -> std::net::SocketAddr {
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     };

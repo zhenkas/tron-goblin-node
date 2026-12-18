@@ -58,6 +58,7 @@ flate2.workspace = true
 twox-hash = "1.6"
 rand = "0.8"
 libc = "0.2"
+uplink = { path = "../uplink" }
 
 [dev-dependencies]
 hex-literal.workspace = true

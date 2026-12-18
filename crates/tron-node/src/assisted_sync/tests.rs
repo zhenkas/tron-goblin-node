@@ -1683,6 +1683,73 @@ fn prior_value_hash_separates_absence_boundaries_and_order() {
     assert_ne!(hash(vec![]), hash(vec![e(0, "", None)]));
 }
 
+/// Leaving assisted mode, for whatever reason, tells the sync drivers that
+/// the head moved under them; entering it does not.
+#[test]
+fn leaving_assisted_mode_tells_the_sync_drivers_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = rig(dir.path(), config());
+    rt.switch_mode(true).unwrap();
+    assert!(!rt.leadership.take_own_sync_resumes());
+    rt.switch_mode(false).unwrap();
+    assert!(rt.leadership.take_own_sync_resumes());
+    assert!(!rt.leadership.take_own_sync_resumes());
+}
+
+/// The two forms of one account row met on mainnet before block 88773290: as
+/// the node that executed the account's last block wrote it, and as the
+/// snapshot of 2026-12-11 holds it, with one asset balance inline.
+#[test]
+fn account_row_from_a_snapshot_with_an_inline_asset_balance_is_the_same_prior_value() {
+    const COMMON: &str = "1a1541ff1a262841c378139e547e2326173cd7e56c451020914e48c8959bd5c03350a8928394a6349801ce04b001c382cf9d02d2010d18bedfa4990248f8c0dd0d6001fa01241a056f776e657220013a190a1541ff1a262841c378139e547e2326173cd7e56c451010018a024b080210021a06616374697665200132207fff1fc0033ec30f0000000000000000000000000000000000000000000000003a190a1541ff1a262841c378139e547e2326173cd7e56c45101001";
+    let executed = hex::decode(format!("{COMMON}e00301")).unwrap();
+    let snapshot =
+        hex::decode(format!("{COMMON}c203100a073130303531393010acb6858bac10e00301")).unwrap();
+    let accounts = tron_chainbase::UndoStoreId::Accounts as u32;
+    let key = &executed[2..23];
+    let hash = |store: u32, row: &[u8]| journal::before_digest([(store, key, Some(row))].into_iter());
+    assert_eq!(hash(accounts, &executed), hash(accounts, &snapshot));
+    // Only for the account store, and only the inline balances.
+    let other = tron_chainbase::UndoStoreId::Witnesses as u32;
+    assert_ne!(hash(other, &executed), hash(other, &snapshot));
+    let mut balance_changed = snapshot.clone();
+    balance_changed[25] ^= 1;
+    assert_ne!(hash(accounts, &snapshot), hash(accounts, &balance_changed));
+    // A row not marked optimized keeps its inline balances in the comparison.
+    let unmarked = &snapshot[..snapshot.len() - 3];
+    let unmarked_bare = &executed[..executed.len() - 3];
+    assert_ne!(hash(accounts, unmarked), hash(accounts, unmarked_bare));
+
+    // A record written before this rule hashed the row as stored; it still
+    // proves its own prior values, and a different row still does not.
+    let record = |row: &[u8], hashed_as: &[u8]| {
+        let mut block = wire::BlockBundle {
+            deltas: vec![wire::Delta {
+                store: accounts,
+                key: key.to_vec(),
+                before: Some(row.to_vec()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut old = twox_hash::XxHash64::with_seed(0);
+        use std::hash::Hasher;
+        old.write(&1u64.to_be_bytes());
+        old.write(&accounts.to_be_bytes());
+        old.write(&(key.len() as u64).to_be_bytes());
+        old.write(key);
+        old.write(&[1]);
+        old.write(&(hashed_as.len() as u64).to_be_bytes());
+        old.write(hashed_as);
+        block.before_digest = old.finish().to_be_bytes().to_vec();
+        block
+    };
+    assert!(journal::before_digest_holds(&record(&snapshot, &snapshot)));
+    assert!(journal::before_digest_holds(&record(&executed, &executed)));
+    assert!(journal::before_digest_holds(&record(&snapshot, &executed)));
+    assert!(!journal::before_digest_holds(&record(&balance_changed, &snapshot)));
+}
+
 #[test]
 fn blocks_travel_without_prior_values_and_are_proved_by_their_hash() {
     let a = tempfile::tempdir().unwrap();

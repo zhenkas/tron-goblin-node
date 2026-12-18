@@ -79,6 +79,25 @@ pub struct EnergyPreConsume {
     pub orig_lct: i64,
     pub orig_window: i64,
     pub orig_window_optimized: bool,
+    /// The row had no `account_resource` message at all. java's discarded
+    /// pre-consume leaves it that way, and an absent message is not the same
+    /// bytes as an empty one.
+    pub orig_resource_absent: bool,
+}
+
+impl EnergyPreConsume {
+    /// Put back the energy fields the budget overwrote (VM revert).
+    fn restore_original(&self, account: &mut Account) {
+        if self.orig_resource_absent {
+            account.account_resource = None;
+            return;
+        }
+        let r = account.account_resource.get_or_insert_with(Default::default);
+        r.energy_usage = self.orig_usage;
+        r.latest_consume_time_for_energy = self.orig_lct;
+        r.energy_window_size = self.orig_window;
+        r.energy_window_optimized = self.orig_window_optimized;
+    }
 }
 
 thread_local! {
@@ -168,6 +187,7 @@ fn apply_energy_pre_consume(
             )
         })
         .unwrap_or((0, 0, 0, false));
+    let orig_resource_absent = account.account_resource.is_none();
     // c. updateUsage: decay the stored usage to `now`, rewrite the window.
     update_usage(
         account,
@@ -209,6 +229,7 @@ fn apply_energy_pre_consume(
         orig_lct,
         orig_window,
         orig_window_optimized,
+        orig_resource_absent,
     }
 }
 
@@ -1053,21 +1074,13 @@ pub fn revert_energy_pre_consume(
     if let Some(o) = origin {
         if o != caller {
             if let (Some(cap), Some(mut a)) = (get_pre_tx_energy(o), accounts.get(o)?) {
-                let r = a.account_resource.get_or_insert_with(Default::default);
-                r.energy_usage = cap.orig_usage;
-                r.latest_consume_time_for_energy = cap.orig_lct;
-                r.energy_window_size = cap.orig_window;
-                r.energy_window_optimized = cap.orig_window_optimized;
+                cap.restore_original(&mut a);
                 accounts.put(o, &a)?;
             }
         }
     }
     if let (Some(cap), Some(mut a)) = (get_pre_tx_energy(caller), accounts.get(caller)?) {
-        let r = a.account_resource.get_or_insert_with(Default::default);
-        r.energy_usage = cap.orig_usage;
-        r.latest_consume_time_for_energy = cap.orig_lct;
-        r.energy_window_size = cap.orig_window;
-        r.energy_window_optimized = cap.orig_window_optimized;
+        cap.restore_original(&mut a);
         accounts.put(caller, &a)?;
     }
     Ok(())

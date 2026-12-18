@@ -33,9 +33,9 @@ pub fn dispose_fee_to_blackhole(
         dyn_props.burn_trx(fee);
     } else {
         // java `AccountStore.getBlackhole()` resolves the configured
-        // `ACCOUNT_BLACKHOLE` address; on mainnet that is `MAINNET_ASSETS[2]`,
+        // `ACCOUNT_BLACKHOLE` address: the third genesis account of the chain,
         // seeded at genesis (so the row is always present on a real chain).
-        let blackhole = Address::from_raw(tron_types::MAINNET_ASSETS[2].address);
+        let blackhole = Address::from_raw(tron_types::blackhole_address());
         if let Some(mut acct) = accounts.get(&blackhole)? {
             // `Commons.adjustBalance(.., +fee)`: a positive amount never takes the
             // insufficient-balance branch and never overflows for real fee sizes

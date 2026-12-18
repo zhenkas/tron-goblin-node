@@ -1502,7 +1502,15 @@ pub fn get_exchange_by_id(p: &Value, s: &RpcState) -> Result<Value, RpcError> {
 /// `getNodeInfo` — minimal node identity. Java-tron returns a large
 /// blob; we return chain id, head block number, and the client
 /// version so wallets that probe it get a reasonable response.
+///
+/// The connection counts follow java's meaning: active = connections we
+/// dialed, passive = connections that dialed us, current = both.
 pub fn get_node_info(_p: &Value, s: &RpcState) -> Result<Value, RpcError> {
+    let (active, passive) = s
+        .metrics
+        .as_ref()
+        .map(|m| (m.active_peers(), m.p2p_inbound_peers()))
+        .unwrap_or((0, 0));
     Ok(json!({
         "configNodeInfo": {
             "p2pVersion": "0",
@@ -1513,9 +1521,9 @@ pub fn get_node_info(_p: &Value, s: &RpcState) -> Result<Value, RpcError> {
             "timestamp": s.dyn_props.latest_block_header_timestamp().unwrap_or(0),
         },
         "machineInfo": {},
-        "activeConnectCount": 0,
-        "currentConnectCount": 0,
-        "passiveConnectCount": 0,
+        "activeConnectCount": active,
+        "currentConnectCount": active + passive,
+        "passiveConnectCount": passive,
         "totalFlow": 0,
     }))
 }

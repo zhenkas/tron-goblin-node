@@ -413,6 +413,47 @@ fn reverted_sub_call_does_not_persist_callee_energy_usage() {
     );
 }
 
+/// Same shape, but the callee has no `ContractState` row before the call.
+/// java's discarded child deposit leaves none afterwards. A mainnet state
+/// comparison at block 88,671,735 found two empty-valued rows in our store
+/// that java does not have: the rollback wrote a default record back instead
+/// of removing the row.
+#[test]
+fn reverted_sub_call_leaves_no_record_for_a_callee_that_had_none() {
+    let stores = fresh_stores();
+    stores.dynamic_properties.put_long(b"ALLOW_DYNAMIC_ENERGY", 1);
+    stores.dynamic_properties.put_long(b"DYNAMIC_ENERGY_THRESHOLD", 1);
+    stores.dynamic_properties.put_long(b"DYNAMIC_ENERGY_INCREASE_FACTOR", 10_000);
+    stores.dynamic_properties.put_long(b"DYNAMIC_ENERGY_MAX_FACTOR", 100_000);
+    stores.dynamic_properties.save_current_cycle_number(5);
+
+    let mut f_code = make_workload(8);
+    f_code.pop();
+    f_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // PUSH1 0 PUSH1 0 REVERT
+    let f = install(&stores, 0x02, &f_code);
+    assert!(stores.contract_state.get(&Address::from_raw(f)).unwrap().is_none());
+
+    let mut c_code: Vec<u8> = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, // ret/args/value = 0
+        0x73, // PUSH20 <F>
+    ];
+    c_code.extend_from_slice(&f[1..21]);
+    c_code.extend_from_slice(&[0x62, 0x01, 0x86, 0xa0, 0xf1, 0x50, 0x00]); // gas, CALL, POP, STOP
+    let c = install(&stores, 0x01, &c_code);
+
+    let owner = fund_user(&stores, 0x09);
+    let _ = run(&stores, owner, c);
+
+    assert!(
+        stores.contract_state.get(&Address::from_raw(f)).unwrap().is_none(),
+        "a reverted sub-call must not leave a record for a contract that had none"
+    );
+    assert!(
+        stores.contract_state.get(&Address::from_raw(c)).unwrap().is_some(),
+        "the successful caller keeps its own record"
+    );
+}
+
 #[test]
 fn reverted_top_level_tx_discards_catch_up_and_usage() {
     // java-tron `VMActuator.execute` only calls `rootRepository.commit()` when

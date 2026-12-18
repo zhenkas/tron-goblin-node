@@ -58,6 +58,7 @@ async fn spawn_http_server() -> (std::net::SocketAddr, RpcState, AccountStore, B
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     };
@@ -508,6 +509,7 @@ async fn spawn_server_head_hash_only() -> std::net::SocketAddr {
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     };

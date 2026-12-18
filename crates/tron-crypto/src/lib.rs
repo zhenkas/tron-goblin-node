@@ -9,6 +9,7 @@ pub mod address;
 pub mod base58check;
 pub mod hash;
 pub mod merkle;
+pub mod pq;
 pub mod rlp;
 pub mod signature;
 pub mod sm2;

@@ -399,6 +399,9 @@ pub fn import_from_directory(
             })?;
         }
     }
+    if force {
+        drop_records_of_the_replaced_state(data_dir)?;
+    }
     std::fs::create_dir_all(&db_root).map_err(|e| ImportError::Io {
         path: db_root.clone(),
         source: e,
@@ -463,6 +466,40 @@ pub fn import_from_directory(
     merge_java_checkpoint(&stores, data_dir)?;
     let report = build_report(&stores, store_names, bytes_copied)?;
     Ok(report)
+}
+
+/// What the node keeps beside the stores and that describes the state being
+/// replaced, not the chain:
+///
+/// * `checkpoint` — pending writes of the old state, replayed over the stores
+///   at start; left in place they would overwrite imported rows;
+/// * `assisted-sync` — the window of recent state changes and the receiver
+///   cursor, both counted from the old head;
+/// * `archive`, `commitment` — per-block versions of the old state;
+/// * `index` — a projection with its own cursor, rebuilt from the stores.
+///
+/// The firehose log and the history boundary are records of the chain
+/// itself; they stay, and the node checks them against the imported head
+/// when it starts.
+pub const REPLACED_STATE_DIRS: [&str; 5] =
+    ["checkpoint", "assisted-sync", "archive", "commitment", "index"];
+
+fn drop_records_of_the_replaced_state(data_dir: &Path) -> Result<(), ImportError> {
+    for name in REPLACED_STATE_DIRS {
+        let path = data_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+        }
+        .map_err(|e| ImportError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        tracing::info!(dir = %path.display(), "import: removed a record of the replaced state");
+    }
+    Ok(())
 }
 
 /// Replay a java-tron on-disk checkpoint (`database/tmp` V1 or
@@ -595,6 +632,9 @@ pub fn import_live(
                 source: e,
             })?;
         }
+    }
+    if force {
+        drop_records_of_the_replaced_state(data_dir)?;
     }
     std::fs::create_dir_all(&db_root).map_err(|e| ImportError::Io {
         path: db_root.clone(),
@@ -1217,6 +1257,46 @@ mod tests {
         let report =
             import_from_directory(&snap_db, &dest, ImportMode::Copy, true).expect("force");
         assert!(report.stores_imported >= 20);
+
+        cleanup(snap_db.parent().unwrap());
+        cleanup(&dest);
+    }
+
+    /// A node that has run leaves records of its state beside the stores.
+    /// Pending checkpoint writes in particular are replayed over the stores
+    /// at the next start, so they must not outlive the state they belong to.
+    /// The chain's own records (firehose log, history boundary) stay.
+    #[serial_test::serial(snapshot)]
+    #[test]
+    fn import_with_force_drops_records_of_the_replaced_state_only() {
+        let snap_db = build_minimal_snapshot();
+        let dest = temp_dir("dest-force-records");
+        import_from_directory(&snap_db, &dest, ImportMode::Copy, false).unwrap();
+        let pending = tron_chainbase::CheckPointV2::new(&dest);
+        pending
+            .write(&[tron_chainbase::CheckpointEntry {
+                db_name: "account".into(),
+                key: b"k".to_vec(),
+                value: Some(b"old state".to_vec()),
+            }])
+            .unwrap();
+        assert!(pending.root_path().exists());
+        let kept = ["firehose", "history-pruning"];
+        for name in REPLACED_STATE_DIRS.iter().chain(&kept) {
+            std::fs::create_dir_all(dest.join(name).join("sub")).unwrap();
+            std::fs::write(dest.join(name).join("sub/file"), b"x").unwrap();
+        }
+        std::fs::write(dest.join("peer_state.json"), b"{}").unwrap();
+
+        import_from_directory(&snap_db, &dest, ImportMode::Copy, true).expect("force");
+
+        for name in REPLACED_STATE_DIRS {
+            assert!(!dest.join(name).exists(), "{name} describes the replaced state");
+        }
+        for name in kept {
+            assert!(dest.join(name).join("sub/file").exists(), "{name} is the chain's record");
+        }
+        assert!(dest.join("peer_state.json").exists());
 
         cleanup(snap_db.parent().unwrap());
         cleanup(&dest);

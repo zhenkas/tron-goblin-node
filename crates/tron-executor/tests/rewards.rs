@@ -99,6 +99,7 @@ fn empty_block(num: i64, parent_hash: [u8; 32], witness: [u8; 21], timestamp_ms:
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     }

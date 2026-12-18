@@ -202,8 +202,16 @@ pub fn consume_bandwidth(
         // that flag is active).
         if stores.dyn_props.allow_consensus_logic_optimization() {
             let max = stores.dyn_props.max_create_account_tx_size();
-            let create_size =
-                serialized_bytes(tx) as i64 - tx.signature.len() as i64 * PER_SIGN_LENGTH;
+            // Post-quantum signatures are taken off as well, each at its
+            // scheme's full wire size (java `computePQAuthSigWireSize`).
+            let pq_overhead: i64 = tron_chainbase::fork::pq_signatures(tx)
+                .iter()
+                .filter_map(|sig| tron_crypto::pq::PqScheme::from_wire(sig.scheme))
+                .map(|scheme| scheme.auth_sig_wire_size() as i64)
+                .sum();
+            let create_size = serialized_bytes(tx) as i64
+                - tx.signature.len() as i64 * PER_SIGN_LENGTH
+                - pq_overhead;
             if create_size > max {
                 return Err(BandwidthError::TooBigCreateAccountTx { size: create_size, max });
             }
@@ -953,6 +961,7 @@ mod serialized_bytes_tests {
             signature: (0..sigs).map(|i| vec![i as u8; 65]).collect(),
             ret,
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         }
     }
 
@@ -1055,6 +1064,7 @@ mod serialized_bytes_tests {
             signature: vec![vec![0u8; 65]],
             ret: vec![tron_proto::transaction::Result::default()],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let without = t.encoded_len();
         // Absent field-10 (well-formed tx) → no size change.

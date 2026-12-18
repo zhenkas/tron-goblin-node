@@ -561,6 +561,7 @@ fn build_chain(count: u32) -> Vec<Block> {
                     account_state_root: Vec::new(),
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
         };
         sign_block(&mut block, &priv_key).expect("sign");
@@ -602,6 +603,7 @@ fn sample_tx(block_num: i64, index_in_block: u8) -> Transaction {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     }
 }
 

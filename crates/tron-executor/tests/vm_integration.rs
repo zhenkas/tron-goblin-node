@@ -190,6 +190,7 @@ fn executor_runs_trigger_smart_contract_end_to_end() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -309,6 +310,7 @@ fn block_recorded_out_of_time_discards_vm_state_but_charges_energy() {
             ..Default::default()
         }],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -412,6 +414,7 @@ fn executor_top_level_calltoken_trigger_runs_with_trc10_transfer() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -783,6 +786,7 @@ fn trigger_smart_contract_with_wrong_signer_is_rejected_by_permission_check() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     // Sign with BOB's key, even though the transaction says Alice
     // is the owner.
@@ -907,6 +911,7 @@ fn internal_call_trace_is_captured_for_nested_call() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -1029,6 +1034,7 @@ fn selfdestruct_emits_suicide_internal_tx() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -1166,6 +1172,7 @@ fn default_exec_config_drops_internal_tx_traces() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
 
@@ -1274,6 +1281,7 @@ fn trigger_tx(caller_priv: &[u8; 32], caller: [u8; 21], contract: [u8; 21]) -> T
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, caller_priv).expect("sign tx");
     tx
@@ -1797,6 +1805,7 @@ fn revert_after_sstore_drops_storage_write_but_charges_energy() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign");
 
@@ -1923,6 +1932,7 @@ fn halt_after_sstore_drops_storage_write_but_charges_energy() {
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign");
 
@@ -2173,6 +2183,7 @@ fn make_trigger_tx(caller_priv: [u8; 32], caller: [u8; 21], contract: [u8; 21]) 
         signature: Vec::new(),
         ret: Vec::new(),
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign tx");
     tx
@@ -2268,5 +2279,96 @@ fn whole_tx_success_commits_reward_settle_delegation() {
     assert!(
         dlg.get_account_vote(5, &a).unwrap().is_some(),
         "committed settle must write the current-cycle account-vote snapshot"
+    );
+}
+
+/// A deploy whose constructor creates a child contract and then returns
+/// `runtime_len` bytes of runtime code. Returns the state after the block and
+/// the transaction's outcome.
+fn deploy_with_nested_create(seed: u8, runtime_len: u16) -> (StateBackends, TxOutcome) {
+    let state = build_state();
+    let (caller_priv, caller) = caller_keypair(seed);
+    AccountStore::new(state.accounts.clone())
+        .put(
+            &Address::from_raw(caller),
+            &Account { address: caller.to_vec(), balance: 100_000_000_000, ..Default::default() },
+        )
+        .unwrap();
+
+    // Child init code: MSTORE8(0, 0); RETURN(0, 1) — a one-byte runtime.
+    let child_init: [u8; 10] = [0x60, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3];
+    let mut bytecode = vec![0x69]; // PUSH10 child_init
+    bytecode.extend_from_slice(&child_init);
+    bytecode.extend_from_slice(&[
+        0x60, 0x00, 0x52, // MSTORE at 0: the init code lands in memory[22..32]
+        0x60, 0x0a, 0x60, 0x16, 0x60, 0x00, 0xf0, // CREATE(value 0, offset 22, size 10)
+        0x50, // POP
+        0x61, (runtime_len >> 8) as u8, runtime_len as u8, // PUSH2 runtime_len
+        0x60, 0x00, 0xf3, // RETURN(0, runtime_len)
+    ]);
+
+    let create = tron_proto::CreateSmartContract {
+        owner_address: caller.to_vec(),
+        new_contract: Some(tron_proto::SmartContract {
+            origin_address: caller.to_vec(),
+            bytecode,
+            consume_user_resource_percent: 100,
+            origin_energy_limit: 10_000_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let any = Any {
+        type_url: "type.googleapis.com/protocol.CreateSmartContract".into(),
+        value: create.encode_to_vec(),
+    };
+    let mut tx = Transaction {
+        raw_data: Some(TxRaw {
+            contract: vec![TxContract {
+                r#type: ContractType::CreateSmartContract as i32,
+                parameter: Some(any),
+                ..Default::default()
+            }],
+            timestamp: 1_700_000_000_000,
+            // Buys far less energy than storing 24 KiB of code costs, far
+            // more than the constructor itself needs.
+            fee_limit: 30_000_000,
+            ..Default::default()
+        }),
+        signature: Vec::new(),
+        ret: Vec::new(),
+        unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
+    };
+    tron_types::sign_transaction(&mut tx, &caller_priv).expect("sign");
+
+    let block = make_block(1, [0u8; 32], vec![tx]);
+    let config = ExecConfig { require_fee_limit: true, ..ExecConfig::unsigned() };
+    let report =
+        execute_block_with_config(&state, &block, None, &config).expect("execute_block");
+    let outcome = report.tx_results[0].outcome.clone();
+    (state, outcome)
+}
+
+/// java keeps a nested deploy's `SmartContract` and ABI rows in the frame's
+/// repository, so a transaction that fails after the constructor ran leaves
+/// none of them. Seen on Nile block 73657282: the deploy ran out of energy
+/// storing its own code after its constructor had created a child.
+#[test]
+fn failed_deploy_leaves_no_rows_of_the_contract_its_constructor_created() {
+    // Control: a one-byte runtime is affordable — the deploy and its child
+    // both stay, so the constructor really does create a contract.
+    let (state, outcome) = deploy_with_nested_create(0xb1, 1);
+    assert_eq!(outcome, TxOutcome::Success, "control deploy must succeed");
+    assert_eq!(state.contracts.scan_all().unwrap().len(), 2, "deploy and its child");
+
+    // 24 KiB of runtime code costs more energy than the fee limit buys.
+    let (state, outcome) = deploy_with_nested_create(0xb2, 0x6000);
+    assert_ne!(outcome, TxOutcome::Success, "the deploy must fail storing its code");
+    assert!(state.contracts.scan_all().unwrap().is_empty(), "no contract row may remain");
+    assert!(state.abi.scan_all().unwrap().is_empty(), "no ABI row may remain");
+    assert!(
+        state.code.as_ref().unwrap().scan_all().unwrap().is_empty(),
+        "no code row may remain"
     );
 }

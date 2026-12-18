@@ -88,7 +88,8 @@ pub struct Trc10Inspector {
     /// `energy_usage` / dynamic-factor drift. One snapshot per frame suffices —
     /// both writes target the same address, so restoring the pre-frame row
     /// undoes both; LIFO restore handles nested/recursive same-contract frames.
-    cs_journal: Vec<(tron_crypto::address::Address, ContractState)>,
+    /// `None` records that the contract had no row at all.
+    cs_journal: Vec<(tron_crypto::address::Address, Option<ContractState>)>,
     /// Per-frame marker into `cs_journal` (parallels `committed_starts`).
     cs_journal_starts: Vec<usize>,
     /// Shared per-frame rollback log for the staking / SELFDESTRUCT opcode
@@ -435,8 +436,19 @@ impl Trc10Inspector {
         }
         if let Some(cs) = self.contract_state.clone() {
             while self.cs_journal.len() > jstart {
-                if let Some((addr, row)) = self.cs_journal.pop() {
-                    let _ = cs.put(&addr, &row);
+                match self.cs_journal.pop() {
+                    Some((addr, Some(row))) => {
+                        let _ = cs.put(&addr, &row);
+                    }
+                    // The contract had no record before the reverted frame
+                    // touched it: java's discarded deposit leaves none, so
+                    // the row goes away again. Writing a default record back
+                    // would leave an empty row java does not have (found on
+                    // mainnet at block 88,671,735: two such rows).
+                    Some((addr, None)) => {
+                        let _ = cs.delete(&addr);
+                    }
+                    None => {}
                 }
             }
         } else {
@@ -559,7 +571,7 @@ impl<CTX> Inspector<CTX, EthInterpreter> for Trc10Inspector {
         // One snapshot per frame covers both writes (same target); the marker
         // for this frame was pushed in `call`/`create`.
         if !self.cs_journal_starts.is_empty() {
-            let prior = cs.get(&tron_addr).ok().flatten().unwrap_or_default();
+            let prior = cs.get(&tron_addr).ok().flatten();
             self.cs_journal.push((tron_addr, prior));
         }
 

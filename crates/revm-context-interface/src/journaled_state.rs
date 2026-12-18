@@ -234,6 +234,12 @@ pub trait JournalTr {
     ) {
     }
 
+    /// TRON fork: name the address a top-level `CreateSmartContract` is
+    /// deploying, so that [`Self::tron_account_created_locally`] and the
+    /// SELFDESTRUCT destroy rule treat it as created in this transaction
+    /// (java `Repository.putNewContract`). Default no-op.
+    fn set_tron_top_level_deploy(&mut self, _address: Option<Address>) {}
+
     /// TRON fork: set the full 256-bit `CHAINID` value (see
     /// [`Self::tron_chain_id_word`]). Default no-op.
     fn set_tron_chain_id_word(&mut self, _word: Option<U256>) {}

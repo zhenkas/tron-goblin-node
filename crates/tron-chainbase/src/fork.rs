@@ -105,6 +105,147 @@ pub const FORK_VERSIONS: [ForkVersion; 30] = [
     ForkVersion { version: VERSION_4_8_3, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
 ];
 
+// The block-version numbers of the latest releases differ between chains:
+// Nile runs the post-quantum branch of java-tron, which numbers its releases
+// on its own (`Parameter.ForkBlockVersionEnum` of
+// tron-nile-testnet/nile-testnet).
+pub use tron_types::chain::{chain, set_chain, Chain};
+
+/// A java-tron release whose rules the node gates on. The number such a
+/// release stamps on blocks depends on the chain; see [`release_version_on`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    V4_8_2_2,
+    V4_8_2_3,
+    V4_8_2_4,
+    V4_8_3,
+    /// The first post-quantum release (`VERSION_4_8_2_PQ1`). Nile only.
+    Pq1,
+}
+
+pub const NILE_VERSION_4_8_1: i32 = 33;
+pub const NILE_VERSION_4_8_0_1: i32 = 34;
+pub const NILE_VERSION_4_8_2_PQ1: i32 = 37;
+pub const NILE_VERSION_4_8_2_2_PQ1: i32 = 38;
+pub const NILE_VERSION_4_8_2_3_PQ1: i32 = 39;
+pub const NILE_VERSION_4_8_2_4_PQ1: i32 = 40;
+pub const NILE_VERSION_4_8_3_PQ1: i32 = 41;
+
+/// Nile's `ForkBlockVersionEnum.values()`, in declaration order. Up to 4.8.0
+/// it is the mainnet table. After it Nile activated 4.8.1 before 4.8.0.1, and
+/// from 37 on every number is one release behind mainnet's because the
+/// post-quantum release took 37.
+pub const NILE_FORK_VERSIONS: [ForkVersion; 31] = [
+    ForkVersion { version: ENERGY_LIMIT, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_3_2_2, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_3_5, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_3_6, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_3_6_5, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_3_6_6, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_4_0, hard_fork_time_ms: 0, rate: 0 },
+    ForkVersion { version: VERSION_4_0_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_1_2, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_2, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_3, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_4, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_5, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_6, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7_2, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7_4, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7_5, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_7_7, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: VERSION_4_8_0, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: NILE_VERSION_4_8_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: NILE_VERSION_4_8_0_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 70 },
+    ForkVersion { version: VERSION_4_8_1_1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 70 },
+    ForkVersion { version: VERSION_4_8_2, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: NILE_VERSION_4_8_2_PQ1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+    ForkVersion { version: NILE_VERSION_4_8_2_2_PQ1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 70 },
+    ForkVersion { version: NILE_VERSION_4_8_2_3_PQ1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 70 },
+    ForkVersion { version: NILE_VERSION_4_8_2_4_PQ1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 70 },
+    ForkVersion { version: NILE_VERSION_4_8_3_PQ1, hard_fork_time_ms: HARD_FORK_TIME_2020_08_07, rate: 80 },
+];
+
+/// `Parameter.ChainConstant.BLOCK_VERSION` of the release `chain` runs.
+pub fn block_version_on(chain: Chain) -> i32 {
+    match chain {
+        Chain::Mainnet => BLOCK_VERSION,
+        Chain::Nile => NILE_VERSION_4_8_3_PQ1,
+    }
+}
+
+pub fn fork_versions_on(chain: Chain) -> &'static [ForkVersion] {
+    match chain {
+        Chain::Mainnet => &FORK_VERSIONS,
+        Chain::Nile => &NILE_FORK_VERSIONS,
+    }
+}
+
+/// The fork table of this process's chain.
+pub fn fork_versions() -> &'static [ForkVersion] {
+    fork_versions_on(chain())
+}
+
+/// The block version `release` carries on `chain`, or `None` when that chain
+/// has no such release.
+pub fn release_version_on(chain: Chain, release: Release) -> Option<i32> {
+    match (chain, release) {
+        (Chain::Mainnet, Release::V4_8_2_2) => Some(VERSION_4_8_2_2),
+        (Chain::Mainnet, Release::V4_8_2_3) => Some(VERSION_4_8_2_3),
+        (Chain::Mainnet, Release::V4_8_2_4) => Some(VERSION_4_8_2_4),
+        (Chain::Mainnet, Release::V4_8_3) => Some(VERSION_4_8_3),
+        (Chain::Mainnet, Release::Pq1) => None,
+        (Chain::Nile, Release::Pq1) => Some(NILE_VERSION_4_8_2_PQ1),
+        (Chain::Nile, Release::V4_8_2_2) => Some(NILE_VERSION_4_8_2_2_PQ1),
+        (Chain::Nile, Release::V4_8_2_3) => Some(NILE_VERSION_4_8_2_3_PQ1),
+        (Chain::Nile, Release::V4_8_2_4) => Some(NILE_VERSION_4_8_2_4_PQ1),
+        (Chain::Nile, Release::V4_8_3) => Some(NILE_VERSION_4_8_3_PQ1),
+    }
+}
+
+/// Does this process's chain run software that knows post-quantum
+/// signatures? Where it does not, `pq_auth_sig` is an unknown field that
+/// validation never looks at.
+pub fn chain_knows_pq() -> bool {
+    release_version_on(chain(), Release::Pq1).is_some()
+}
+
+/// The post-quantum signatures of `tx` as this process's chain sees them:
+/// none where the field is unknown to the chain's software.
+pub fn pq_signatures(tx: &tron_proto::Transaction) -> &[tron_proto::PqAuthSig] {
+    if chain_knows_pq() {
+        &tx.pq_auth_sig
+    } else {
+        &[]
+    }
+}
+
+/// java `TransactionCapsule.getTotalSignatureCount`.
+pub fn total_signature_count(tx: &tron_proto::Transaction) -> usize {
+    tx.signature.len() + pq_signatures(tx).len()
+}
+
+impl DynamicPropertiesStore {
+    /// java `isPqSchemeAllowed`: has the proposal that activates `scheme`
+    /// (`ALLOW_FN_DSA_512` #1000, `ALLOW_ML_DSA_44` #1001) taken effect?
+    pub fn pq_scheme_allowed(&self, scheme: tron_crypto::pq::PqScheme) -> bool {
+        let key: &[u8] = match scheme {
+            tron_crypto::pq::PqScheme::FnDsa512 => b"ALLOW_FN_DSA_512",
+            tron_crypto::pq::PqScheme::MlDsa44 => b"ALLOW_ML_DSA_44",
+        };
+        self.get_long(key) == Some(1)
+    }
+
+    /// java `isAnyPqSchemeAllowed`.
+    pub fn any_pq_scheme_allowed(&self) -> bool {
+        use tron_crypto::pq::PqScheme;
+        self.pq_scheme_allowed(PqScheme::FnDsa512) || self.pq_scheme_allowed(PqScheme::MlDsa44)
+    }
+}
+
 const STATS_KEY_PREFIX: &[u8] = b"FORK_VERSION_";
 const VERSION_UPGRADE: u8 = 1;
 const VERSION_DOWNGRADE: u8 = 0;
@@ -118,7 +259,7 @@ pub fn stats_key(version: i32) -> Vec<u8> {
 }
 
 pub fn fork_version(version: i32) -> Option<ForkVersion> {
-    FORK_VERSIONS.iter().copied().find(|f| f.version == version)
+    fork_versions().iter().copied().find(|f| f.version == version)
 }
 
 /// `ceil(rate * witnesses / 100)` in exact integer arithmetic.
@@ -150,6 +291,12 @@ impl DynamicPropertiesStore {
     /// java `saveLatestVersion` (`ByteArray.fromInt`, 4-byte big-endian).
     pub fn save_latest_fork_version(&self, version: i32) {
         self.put_bytes(dynamic_properties_keys::VERSION_NUMBER, &version.to_be_bytes());
+    }
+
+    /// Have the rules of `release` come into force on this process's chain?
+    /// `false` on a chain that has no such release.
+    pub fn release_passed(&self, release: Release) -> bool {
+        release_version_on(chain(), release).is_some_and(|version| self.fork_passed(version))
     }
 
     /// java `ForkController.pass(version)`.
@@ -237,7 +384,7 @@ pub fn update_fork_stats(
 /// A witness producing `version` has not adopted anything newer: clear its
 /// slot in every higher, not-yet-passed fork.
 fn downgrade(dp: &DynamicPropertiesStore, version: i32, slot: usize) {
-    for fv in FORK_VERSIONS.iter() {
+    for fv in fork_versions().iter() {
         if fv.version > version && !dp.fork_passed(fv.version) {
             if let Some(mut stats) = dp.fork_stats(fv.version) {
                 if slot < stats.len() {
@@ -252,7 +399,7 @@ fn downgrade(dp: &DynamicPropertiesStore, version: i32, slot: usize) {
 /// Once `version` has passed, every lower fork that has not passed yet is
 /// marked fully adopted.
 fn upgrade(dp: &DynamicPropertiesStore, version: i32, slot_count: usize) {
-    for fv in FORK_VERSIONS.iter() {
+    for fv in fork_versions().iter() {
         if fv.version < version && !dp.fork_passed(fv.version) {
             let mut stats = dp.fork_stats(fv.version).unwrap_or_default();
             if stats.is_empty() {
@@ -268,7 +415,7 @@ fn upgrade(dp: &DynamicPropertiesStore, version: i32, slot_count: usize) {
 /// has statistics but has not passed starts over with a zeroed array sized
 /// to the new active witness set.
 pub fn reset_fork_stats(dp: &DynamicPropertiesStore, active_witness_count: usize) {
-    for fv in FORK_VERSIONS.iter() {
+    for fv in fork_versions().iter() {
         if dp.fork_stats(fv.version).is_some() && !dp.fork_passed(fv.version) {
             dp.save_fork_stats(fv.version, &vec![VERSION_DOWNGRADE; active_witness_count]);
         }
@@ -294,7 +441,7 @@ pub fn backfill_fork_stats(
     }
     let n = active_witnesses.len();
     let mut latest = 0;
-    for fv in FORK_VERSIONS.iter() {
+    for fv in fork_versions().iter() {
         let adopted = active_witnesses
             .iter()
             .filter(|w| latest_per_witness.get(w).is_some_and(|&v| v >= fv.version))
@@ -343,6 +490,37 @@ mod tests {
         dp.save_latest_block_header_timestamp(1_790_000_000_000);
         dp.put_long(dynamic_properties_keys::MAINTENANCE_TIME_INTERVAL, 21_600_000);
         dp
+    }
+
+    // The chain selector is process-wide, so these tests read the tables
+    // through the `_on` functions and never call `set_chain`.
+    #[test]
+    fn a_process_that_selects_nothing_runs_mainnet() {
+        assert_eq!(chain(), Chain::Mainnet);
+        assert_eq!(fork_versions().len(), FORK_VERSIONS.len());
+        assert_eq!(fork_version(VERSION_4_8_0_1).unwrap().rate, 70);
+        assert_eq!(release_version_on(Chain::Mainnet, Release::V4_8_2_2), Some(37));
+        assert_eq!(release_version_on(Chain::Mainnet, Release::V4_8_3), Some(40));
+        assert_eq!(release_version_on(Chain::Mainnet, Release::Pq1), None);
+    }
+
+    #[test]
+    fn nile_numbers_its_releases_as_the_reference_does() {
+        let table = fork_versions_on(Chain::Nile);
+        let numbers: Vec<i32> = table.iter().map(|f| f.version).collect();
+        assert_eq!(
+            numbers,
+            [5, 6, 7, 8, 9, 10, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+                33, 34, 35, 36, 37, 38, 39, 40, 41]
+        );
+        let rate = |v: i32| table.iter().find(|f| f.version == v).unwrap().rate;
+        assert_eq!((rate(33), rate(34), rate(35), rate(36)), (80, 70, 70, 80));
+        assert_eq!((rate(37), rate(38), rate(39), rate(40), rate(41)), (80, 70, 70, 70, 80));
+        assert_eq!(release_version_on(Chain::Nile, Release::Pq1), Some(37));
+        assert_eq!(release_version_on(Chain::Nile, Release::V4_8_2_2), Some(38));
+        assert_eq!(release_version_on(Chain::Nile, Release::V4_8_2_3), Some(39));
+        assert_eq!(release_version_on(Chain::Nile, Release::V4_8_2_4), Some(40));
+        assert_eq!(release_version_on(Chain::Nile, Release::V4_8_3), Some(41));
     }
 
     #[test]

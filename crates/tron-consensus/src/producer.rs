@@ -93,6 +93,7 @@ pub fn assemble_block(
         block_header: Some(BlockHeader {
             raw_data: Some(raw),
             witness_signature: Vec::new(), // populated by sign_block
+            pq_auth_sig: None,
         }),
         transactions,
     })

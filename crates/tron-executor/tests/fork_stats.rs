@@ -70,6 +70,7 @@ fn block(num: i64, parent: [u8; 32], witness: [u8; 21], ts: i64, version: i32) -
                 ..Default::default()
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: Vec::new(),
     }

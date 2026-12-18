@@ -19,6 +19,8 @@ sm2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 bs58.workspace = true
+pqcrypto-falcon.workspace = true
+pqcrypto-traits.workspace = true
 
 [dev-dependencies]
 hex-literal.workspace = true

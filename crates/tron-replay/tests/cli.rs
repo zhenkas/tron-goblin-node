@@ -110,6 +110,7 @@ fn dump_then_verify_against_real_rocksdb() {
                         account_state_root: Vec::new(),
                     }),
                     witness_signature: Vec::new(),
+                    pq_auth_sig: None,
                 }),
             };
             sign_block(&mut block, &priv_key).unwrap();

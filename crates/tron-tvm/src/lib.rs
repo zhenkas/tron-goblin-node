@@ -74,6 +74,7 @@ pub mod energy;
 pub mod evm;
 pub mod execute;
 pub mod internal_tx;
+pub mod pq_precompiles;
 pub mod precompiles;
 pub mod proposals;
 pub mod reward;

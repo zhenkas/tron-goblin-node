@@ -87,6 +87,7 @@ fn build_shielded_tx(block_num: u64, tx_offset: u8, output_count: usize) -> (Tra
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         },
         tx_id,
     )
@@ -110,6 +111,7 @@ fn put_block(
                 ..Default::default()
             }),
             witness_signature: vec![],
+            pq_auth_sig: None,
         }),
         transactions,
     };

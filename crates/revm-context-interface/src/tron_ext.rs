@@ -429,6 +429,22 @@ pub trait TronDatabaseExt {
         _is_create2: bool,
     ) {
     }
+
+    /// The address a nested CREATE/CREATE2 was just recorded for already holds
+    /// TRX in this transaction's in-flight state — a value transfer earlier in
+    /// the SAME transaction made it a normal account (java
+    /// `createAccountIfNotExist` → `createNormalAccount`), which the committed
+    /// store cannot show. java's `createContractImpl` then keeps that account
+    /// and only retypes it. Called right after
+    /// [`Self::tron_record_created_contract`]. Default no-op.
+    fn tron_note_created_onto_funded(&mut self, _address: Address) {}
+
+    /// The TRX balance the journal holds for `address` right now, handed over
+    /// before a staking / voting / reward bridge runs for it. java's bridges
+    /// read the in-flight `Repository` account, whose balance includes TRX
+    /// moved earlier in the transaction; the committed store row does not.
+    /// Default no-op.
+    fn tron_note_in_flight_balance(&mut self, _address: Address, _balance: i64) {}
 }
 
 // ---- No-op impls for revm-internal database types ----

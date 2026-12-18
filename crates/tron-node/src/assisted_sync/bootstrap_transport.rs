@@ -369,17 +369,21 @@ pub async fn receive(
         let failed_signal = s.clone();
         handles.push(tokio::spawn(async move {
             let mut rx = s.subscribe();
-            if let Err(error) = server
-                .add_service(service)
-                .serve_with_incoming_shutdown(incoming, async move {
-                    if !s.is_shutdown() {
-                        let _ = rx.recv().await;
+            // Dropped at shutdown: an open link is not waited for.
+            let serve = server.add_service(service).serve_with_incoming(incoming);
+            let stopped = async move {
+                if !s.is_shutdown() {
+                    let _ = rx.recv().await;
+                }
+            };
+            tokio::select! {
+                served = serve => {
+                    if let Err(error) = served {
+                        tracing::error!(%error,"bootstrap listener failed");
+                        failed_signal.shutdown();
                     }
-                })
-                .await
-            {
-                tracing::error!(%error,"bootstrap listener failed");
-                failed_signal.shutdown();
+                }
+                _ = stopped => {}
             }
         }));
     }

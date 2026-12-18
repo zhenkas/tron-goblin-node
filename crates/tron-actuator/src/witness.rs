@@ -91,6 +91,8 @@ pub fn execute_witness_create(
     // *account* via `adjustBalance`. `dispose_fee_to_blackhole` reproduces both
     // arms (pre-opt account credit on the from-genesis chain, burn after #49).
     tron_chainbase::dispose_fee_to_blackhole(accounts, dyn_props, fee)?;
+    // …and then counts it: `dynamicStore.addTotalCreateWitnessCost(cost)`.
+    dyn_props.add_total_create_witness_cost(fee);
 
     let witness = Witness {
         address: owner.as_bytes().to_vec(),
@@ -211,7 +213,7 @@ pub fn validate_withdraw_balance(
     // withdraw — the actuator throws, so the tx FAILs. Without this guard a
     // GR's WithdrawBalance SUCCEEDs (allowance → balance) and silently forks
     // from java's recorded FAILED result.
-    if tron_types::mainnet_witnesses()
+    if tron_types::genesis_witnesses()
         .iter()
         .any(|w| &w.address == owner.as_bytes())
     {

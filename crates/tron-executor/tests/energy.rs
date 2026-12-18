@@ -989,6 +989,41 @@ fn revert_undoes_preconsume_to_original_state() {
     );
 }
 
+#[test]
+fn revert_leaves_an_account_without_a_resource_message_without_one() {
+    // Mainnet, e.g. tx 261ac751… in block 88555515: an account that never held
+    // energy triggers a contract and runs OUT_OF_ENERGY having used none. java
+    // discards the budget's pre-consume with the VM's repository and
+    // `payEnergyBill` returns at `getEnergyUsageTotal() <= 0`, so the stored row
+    // still has no `account_resource` message — not an empty one.
+    let env = Env::new();
+    seed_global_energy(&env, 100_000_000_000, 1_000);
+    let alice = Address::from_raw(ALICE);
+    let caller = Account {
+        address: ALICE.to_vec(),
+        balance: 10_000_000_000,
+        ..Default::default()
+    };
+    put(&env.accounts, ALICE, caller.clone());
+
+    let _ = vm_energy_budget_create(
+        &env.accounts,
+        &env.dyn_props,
+        &alice,
+        &caller,
+        10_000_000,
+        0,
+        1_000,
+    );
+    assert!(
+        env.accounts.get(&alice).unwrap().unwrap().account_resource.is_some(),
+        "the budget stamps the energy fields, which creates the message"
+    );
+
+    revert_energy_pre_consume(&env.accounts, &env.dyn_props, &alice, None).unwrap();
+    assert_eq!(env.accounts.get(&alice).unwrap().unwrap(), caller);
+}
+
 // =============================================================================
 // The ALLOW_TVM_FREEZE-on / UNFREEZE_DELAY_DAYS-off window (proposal #52 through
 // Stake 2.0)

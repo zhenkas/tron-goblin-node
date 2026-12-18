@@ -990,6 +990,97 @@ fn withdraw_reward_returns_allowance_and_zeroes_it() {
     assert_eq!(i64::from_be_bytes(buf), 7_500_000);
 }
 
+/// java `Program.withdrawReward`: `nowInMs = getTimestamp() * 1000` — the block
+/// the transaction executes in. While that block is applied the stored head is
+/// still its parent, three seconds earlier. A mainnet state comparison at block
+/// 88,671,735 found `latest_withdraw_time` of six contracts exactly 3000 ms
+/// behind java's.
+#[test]
+fn withdraw_reward_stamps_the_executing_blocks_time_not_the_heads() {
+    let stores = fresh_stores();
+    let caller_user = tron_addr(0xa5);
+    let contract_addr = tron_addr(0xc5);
+    let head_ms = 1_700_000_000_000;
+    let block_ms = head_ms + 3_000;
+    stores.dynamic_properties.save_latest_block_header_timestamp(head_ms);
+
+    let bc = vec![0xd9, 0x60, 0x00, 0x55, 0x00];
+    let hash = code_hash(&bc);
+    stores.code.put(hash.as_slice(), &bc).unwrap();
+    stores.accounts.put(
+        &Address::from_raw(contract_addr),
+        &Account {
+            address: contract_addr.to_vec(),
+            code: bc.clone(),
+            code_hash: hash.as_slice().to_vec(),
+            allowance: 7_500_000,
+            ..Default::default()
+        },
+    ).unwrap();
+    install_caller(&stores, caller_user, 1_000_000_000);
+
+    let outcome = execute_trigger(
+        &stores,
+        VmBlockEnv { block_number: 1, block_timestamp_ms: block_ms, ..Default::default() },
+        &trigger(caller_user, contract_addr),
+        500_000,
+    );
+    assert!(matches!(outcome, VmOutcome::Success { .. }));
+
+    let acct = stores.accounts.get(&Address::from_raw(contract_addr)).unwrap().unwrap();
+    assert_eq!(acct.allowance, 0);
+    assert_eq!(acct.latest_withdraw_time, block_ms);
+}
+
+/// java `VoteRewardUtil.withdrawReward` records `repository.getAccount(owner)`
+/// as the voter's snapshot for the cycle — the in-flight account, whose balance
+/// already holds the TRX this call brought. The account store row gets that
+/// TRX only when the transaction commits. On mainnet the snapshots of the
+/// staking pool 41c64e69… differed from java's in the balance for this reason.
+#[test]
+fn reward_settle_snapshot_carries_the_in_flight_balance() {
+    let stores = fresh_stores();
+    let caller_user = tron_addr(0xa7);
+    let contract_addr = tron_addr(0xc7);
+    stores.dynamic_properties.put_long(b"ALLOW_TVM_VOTE", 1);
+    stores.dynamic_properties.put_long(b"CURRENT_CYCLE_NUMBER", 5);
+
+    let bc = vec![0xd9, 0x50, 0x00]; // WITHDRAWREWARD, POP, STOP
+    let hash = code_hash(&bc);
+    stores.code.put(hash.as_slice(), &bc).unwrap();
+    stores.accounts.put(
+        &Address::from_raw(contract_addr),
+        &Account {
+            address: contract_addr.to_vec(),
+            balance: 40_000_000,
+            code: bc.clone(),
+            code_hash: hash.as_slice().to_vec(),
+            votes: vec![tron_proto::Vote { vote_address: tron_addr(0x77).to_vec(), vote_count: 3 }],
+            ..Default::default()
+        },
+    ).unwrap();
+    install_caller(&stores, caller_user, 1_000_000_000);
+
+    let mut call = trigger(caller_user, contract_addr);
+    call.call_value = 5_000_000;
+    let outcome = execute_trigger(
+        &stores,
+        VmBlockEnv { block_number: 1, block_timestamp_ms: 1_700_000_003_000, ..Default::default() },
+        &call,
+        500_000,
+    );
+    assert!(matches!(outcome, VmOutcome::Success { .. }), "got {outcome:?}");
+
+    let contract = Address::from_raw(contract_addr);
+    assert_eq!(stores.accounts.get(&contract).unwrap().unwrap().balance, 45_000_000);
+    let snapshot = stores
+        .delegation
+        .get_account_vote(5, &contract)
+        .unwrap()
+        .expect("the settle records the voter for the cycle");
+    assert_eq!(snapshot.balance, 45_000_000);
+}
+
 // =============================================================================
 // FREEZE (0xd5) — legacy v1
 // =============================================================================

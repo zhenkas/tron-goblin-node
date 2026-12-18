@@ -158,6 +158,7 @@ fn signed_transfer(seed: u8, expiration_offset_ms: i64) -> (Transaction, [u8; 32
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     let priv_key = {
         let mut k = [0u8; 32];
@@ -199,6 +200,7 @@ fn alice_transfer(to: [u8; 21], amount: i64, expiration_offset_ms: i64) -> Trans
         signature: vec![],
         ret: vec![],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, &ALICE_PRIV).unwrap();
     tx
@@ -224,6 +226,7 @@ fn block_with_tx(num: i64, parent_hash: [u8; 32], ts: i64, tx: Transaction) -> B
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");
@@ -248,6 +251,7 @@ fn empty_block(num: i64, parent_hash: [u8; 32], ts: i64) -> Block {
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
     };
     sign_block(&mut block, &ALICE_PRIV).expect("sign");

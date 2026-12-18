@@ -455,6 +455,10 @@ pub fn parameter_id_to_key(id: i64) -> Option<&'static [u8]> {
         102 => b"ALLOW_OPTIMIZE_TVM_STORAGE_KEY",
         103 => b"ALLOW_TVM_VOTE_POWER_OPTIMIZATION",
         104 => b"ALLOW_TVM_RESOURCE_OPTIMIZATION",
+        // Post-quantum signature schemes (the Nile branch); never proposed
+        // on a chain whose software lacks them.
+        1000 => b"ALLOW_FN_DSA_512",
+        1001 => b"ALLOW_ML_DSA_44",
         _ => return None,
     })
 }

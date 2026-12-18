@@ -1,0 +1,1 @@
+Throwaway certificates and keys for tests only (openssl req -x509 -newkey ec). They guard nothing.

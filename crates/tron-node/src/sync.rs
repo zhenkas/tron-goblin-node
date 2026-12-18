@@ -50,7 +50,7 @@ use tron_chainbase::{
     BlockIndexStore, BlockStore, DynamicPropertiesStore, KvBackend, WitnessScheduleStore,
     WitnessStore,
 };
-use tron_executor::{expected_block_signer, StateBackends};
+use tron_executor::StateBackends;
 use tron_eventer::EventBus;
 use tron_mempool::{MempoolError, TxMempool};
 use tron_net::{
@@ -58,8 +58,8 @@ use tron_net::{
 };
 use tron_proto::{Block, Endpoint};
 use tron_types::{
-    block_id_from_block, genesis_block_id, mainnet_inputs, tx_wire_infos_from_block_bytes,
-    verify_tx_trie_root, verify_tx_trie_root_raw, verify_witness_signature, BlockId, TxWireInfo,
+    block_id_from_block, genesis_block_id, tx_wire_infos_from_block_bytes,
+    verify_tx_trie_root, verify_tx_trie_root_raw, BlockId, TxWireInfo,
 };
 
 use crate::logfmt;
@@ -180,6 +180,11 @@ const SANE_TIP_AHEAD: i64 = 64;
 /// Minimum interval between currency-based preemptions, so several current peers
 /// can't thrash the leader slot before a freshly-promoted leader catches up.
 const PREEMPT_COOLDOWN: Duration = Duration::from_secs(5);
+/// How long a leader whose peer has nothing after our head keeps the slot
+/// before a peer that announced a higher head may take it: two block
+/// intervals, in which a leader at the tip receives the next block and is no
+/// longer exhausted.
+const EXHAUSTED_LEADER_GRACE: Duration = Duration::from_secs(6);
 
 /// Coordinates the single active block-applying `SyncDriver` across the
 /// per-peer driver fleet. The runtime spawns one driver per peer, all
@@ -217,6 +222,23 @@ pub struct SyncLeadership {
     /// it, so a queued reader could wait for minutes. Appliers therefore let
     /// queued readers in first (see [`SyncLeadership::lock_apply`]).
     readers_waiting: std::sync::atomic::AtomicUsize,
+    /// Blocks were written by another path (a cluster partner's results)
+    /// and the node has just gone back to fetching and executing on its own:
+    /// what the drivers had requested and queued refers to a head that is no
+    /// longer theirs. Taken once by the leading driver, which starts its
+    /// sync context afresh at once instead of waiting to be found wedged.
+    own_sync_resumes: std::sync::atomic::AtomicBool,
+}
+
+/// How far below the network tip a node must be for the leader to start its
+/// sync context afresh when the node goes back to its own sync. Closer than
+/// this the next advertised block continues from the head as it is.
+const RESUME_RESET_BEHIND_BLOCKS: i64 = 20;
+
+/// Whether the leader, having just learnt that the node went back to its own
+/// sync, drops what it had requested and queued and starts from the head.
+fn resume_needs_fresh_context(head: i64, network_tip: i64) -> bool {
+    network_tip - head > RESUME_RESET_BEHIND_BLOCKS
 }
 
 #[derive(Debug)]
@@ -239,6 +261,10 @@ struct LeaderState {
     /// the watchdog on every handoff and never hard-reset.
     max_head: i64,
     last_head_advance: Instant,
+    /// The leader's peer answered that it has no block after our head. Until
+    /// it gives one, a peer that announced a higher head is the better
+    /// source. Cleared when the leader applies a block or the slot changes.
+    exhausted: bool,
 }
 
 impl SyncLeadership {
@@ -250,11 +276,25 @@ impl SyncLeadership {
                 last_change: Instant::now(),
                 max_head: 0,
                 last_head_advance: Instant::now(),
+                exhausted: false,
             }),
             network_tip: std::sync::atomic::AtomicI64::new(0),
             apply_lock: std::sync::Mutex::new(()),
             readers_waiting: std::sync::atomic::AtomicUsize::new(0),
+            own_sync_resumes: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The node has gone back to fetching and executing blocks itself.
+    pub fn note_own_sync_resumes(&self) {
+        self.own_sync_resumes
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// True once after [`Self::note_own_sync_resumes`].
+    pub fn take_own_sync_resumes(&self) -> bool {
+        self.own_sync_resumes
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Acquire the fleet single-applier lock. Held for the full duration of a
@@ -312,10 +352,53 @@ impl SyncLeadership {
             g.leader = Some(peer.to_string());
             g.last_progress = Instant::now();
             g.last_change = Instant::now();
+            g.exhausted = false;
             true
         } else {
             false
         }
+    }
+
+    /// The leader's peer has just answered that it lists nothing after our
+    /// head. No-op unless `peer` leads.
+    pub fn note_exhausted(&self, peer: &str) {
+        let mut g = self.inner.lock().expect("SyncLeadership poisoned");
+        if g.leader.as_deref() == Some(peer) {
+            g.exhausted = true;
+        }
+    }
+
+    /// Take the slot from a leader that has nothing more to give. Only for a
+    /// challenger whose peer announced a head above ours (the caller checks
+    /// that): the announcement is a claim, not a block, so it is honoured
+    /// only against a leader that has itself said it is empty, after `grace`
+    /// without a block from it, and not within `cooldown` of the last change
+    /// of hands. A peer that announced more than it lists is dropped by the
+    /// leader path on its first answer, which frees the slot again.
+    /// Returns `true` if `peer` is the leader after the call.
+    pub fn claim_from_exhausted(&self, peer: &str, grace: Duration, cooldown: Duration) -> bool {
+        let mut g = self.inner.lock().expect("SyncLeadership poisoned");
+        if g.leader.as_deref() == Some(peer) {
+            return true;
+        }
+        if g.leader.is_none()
+            || !g.exhausted
+            || g.last_progress.elapsed() < grace
+            || g.last_change.elapsed() < cooldown
+        {
+            return false;
+        }
+        info!(
+            from = g.leader.as_deref().unwrap_or(""),
+            to = peer,
+            idle_ms = g.last_progress.elapsed().as_millis() as u64,
+            "block source changed: the leader had nothing above our head, a peer that announced more takes over"
+        );
+        g.leader = Some(peer.to_string());
+        g.last_progress = Instant::now();
+        g.last_change = Instant::now();
+        g.exhausted = false;
+        true
     }
 
     /// Currency-based preemption: hand leadership to `peer` when an incumbent
@@ -339,7 +422,13 @@ impl SyncLeadership {
         g.leader = Some(peer.to_string());
         g.last_progress = Instant::now();
         g.last_change = Instant::now();
+        g.exhausted = false;
         true
+    }
+
+    /// Whether some driver holds the leadership slot right now.
+    pub fn is_led(&self) -> bool {
+        self.inner.lock().expect("SyncLeadership poisoned").leader.is_some()
     }
 
     /// Raise the shared network-tip estimate to `num` (monotonic). Callers
@@ -368,6 +457,7 @@ impl SyncLeadership {
         if g.leader.as_deref() == Some(peer) {
             g.last_progress = Instant::now();
             g.last_head_advance = Instant::now();
+            g.exhausted = false;
         }
     }
 
@@ -407,6 +497,7 @@ impl SyncLeadership {
         let mut g = self.inner.lock().expect("SyncLeadership poisoned");
         if g.leader.as_deref() == Some(peer) {
             g.leader = None;
+            g.exhausted = false;
         }
     }
 }
@@ -1583,6 +1674,13 @@ impl SyncDriver {
         }
     }
 
+    /// The p2p network this driver announces (`node.p2p.version`): mainnet's
+    /// unless the node follows another chain.
+    pub(crate) fn with_network_id(mut self, network_id: i32) -> Self {
+        self.network_id = network_id;
+        self
+    }
+
     #[cfg(feature = "private-network")]
     pub(crate) fn with_private_network(mut self, network_id: i32, poll_interval: Duration) -> Self {
         self.network_id = network_id;
@@ -1731,11 +1829,36 @@ impl SyncDriver {
     /// is following the tip late — see [`Self::should_preempt_leader`]), it may
     /// also take an occupied slot from a lagging leader, rate-limited by
     /// [`PREEMPT_COOLDOWN`].
-    fn is_active_syncer(&self, peer: &str, eligible: bool, preempt: bool) -> bool {
+    ///
+    /// `proven` — the peer has listed or advertised a block above our head.
+    /// A free slot goes to any eligible peer (someone has to ask first); a
+    /// slot held by a stalled leader goes only to a proven one, so a stall
+    /// is not handed from one peer with nothing to give to the next.
+    ///
+    /// `announced_ahead` — the peer's Hello put its head above ours. That
+    /// alone takes the slot only from a leader whose own peer has said it
+    /// has nothing after our head ([`SyncLeadership::claim_from_exhausted`]):
+    /// otherwise two nodes that restart together, equally behind, hold each
+    /// other as the source while a peer that is ahead stays unasked.
+    fn is_active_syncer(
+        &self,
+        peer: &str,
+        eligible: bool,
+        proven: bool,
+        preempt: bool,
+        announced_ahead: bool,
+    ) -> bool {
         match &self.leadership {
             Some(l) => {
                 (preempt && l.try_preempt(peer, PREEMPT_COOLDOWN))
-                    || l.claim_or_check(peer, LEADERSHIP_STALE, eligible)
+                    || (eligible
+                        && announced_ahead
+                        && l.claim_from_exhausted(peer, EXHAUSTED_LEADER_GRACE, PREEMPT_COOLDOWN))
+                    || l.claim_or_check(
+                        peer,
+                        LEADERSHIP_STALE,
+                        may_claim_leadership(eligible, proven, l.is_led()),
+                    )
             }
             None => true,
         }
@@ -2984,6 +3107,13 @@ impl SyncDriver {
                         // reconverges and is usable again; a persistently forked
                         // one is demoted above after the 2nd strike.
                         std::time::Duration::from_secs(60)
+                    } else if is_configured_peer_unreachable(self.dynamic_pool.is_none(), &reason) {
+                        // A configured peer that is simply not listening: one
+                        // of our own nodes restarting. No connection was made,
+                        // so nothing on its side can count the attempts — ask
+                        // again at the fixed initial interval instead of
+                        // doubling it, and leave the failure count alone.
+                        self.config.initial_backoff
                     } else {
                         peer_failures[peer_idx] = peer_failures[peer_idx].saturating_add(1);
                         backoff_for(self.config.initial_backoff, peer_failures[peer_idx])
@@ -3097,7 +3227,7 @@ impl SyncDriver {
         }
         let genesis = self.state.block_index.as_ref()
             .and_then(|b| BlockIndexStore::new(b.clone()).get(0).ok())
-            .unwrap_or_else(|| genesis_block_id(&mainnet_inputs()));
+            .unwrap_or_else(|| genesis_block_id(&tron_types::chain().genesis_inputs()));
         let head = self.resume_head().unwrap_or(genesis);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3480,13 +3610,17 @@ impl SyncDriver {
         let mut offered_max: i64 = 0;
         // Highest block THIS peer has advertised — its currency, used to decide
         // whether it's a viable faster leader than a tip-lagging incumbent
-        // (see `should_preempt_leader`). Seeded from the handshake head and
-        // raised by live Inventory(BLOCK) adverts; also seeds the shared
-        // network-tip estimate so a single fast peer is enough to detect lag.
-        let mut my_peer_tip: i64 = peer_head.max(0);
+        // (see `should_preempt_leader`) and whether it may take the slot from
+        // a stalled one. Raised only by what the peer has SHOWN: blocks it
+        // listed in an inventory or advertised. The head it announced in its
+        // Hello is a claim, not a block: peers that announce the tip and
+        // then list nothing took the lead on that claim alone and the node
+        // stood still under them. The Hello head still seeds the shared
+        // network-tip estimate, so lag is detected at once.
+        let mut my_peer_tip: i64 = 0;
         let mut ahead_peer = AheadPeerRetention::new(peer_head, self.head_number(), Instant::now());
         if let Some(l) = &self.leadership {
-            l.observe_network_tip(my_peer_tip);
+            l.observe_network_tip(peer_head.max(0));
         }
         // The `(num, id)` list from this peer's most recent ChainInventory to
         // US — our own offered window, kept whether we're leader or worker.
@@ -3770,7 +3904,10 @@ impl SyncDriver {
             // incumbent leader follows it late, take the slot (rate-limited) so
             // we fetch tip blocks from a current peer, not a slow/behind leader.
             let preempt = self.should_preempt_leader(my_peer_tip);
-            let am_leader = self.is_active_syncer(peer, leader_eligible, preempt);
+            let proven = my_peer_tip > self.head_number();
+            let announced_ahead = peer_head > self.head_number();
+            let am_leader =
+                self.is_active_syncer(peer, leader_eligible, proven, preempt, announced_ahead);
             // With a fetch pool attached, every ahead-enough peer also FETCHES
             // (each on its own valid sync context — its own SyncBlockChain →
             // offered window → in-window FetchInvData), while only the leader
@@ -3972,6 +4109,32 @@ impl SyncDriver {
                 };
                 let behind_ms =
                     crate::node_statistics::unix_now_ms() as i64 - last_block_ts;
+                // Back from a partner's results to our own sync: what this
+                // fleet requested and queued belongs to the head it had
+                // before. Far below the tip that is a wedge already — start
+                // afresh now rather than after the idle time below.
+                if multi_peer && am_leader {
+                    if let Some(l) = &self.leadership {
+                        if l.take_own_sync_resumes()
+                            && resume_needs_fresh_context(head_now, l.network_tip())
+                        {
+                            info!(
+                                peer,
+                                head = head_now,
+                                network_tip = l.network_tip(),
+                                "own sync resumes behind the tip; starting the sync context afresh"
+                            );
+                            if let Some(pool) = &self.fetch_pool {
+                                pool.reset();
+                            }
+                            l.note_reset();
+                            self.release_leadership(peer);
+                            return PeerOutcome::PeerFailure(
+                                "own sync resumes behind the tip; reconnecting".to_string(),
+                            );
+                        }
+                    }
+                }
                 if multi_peer
                     && am_leader
                     && last_block_ts > 0
@@ -4401,25 +4564,47 @@ impl SyncDriver {
             // through a token bucket; on bucket-empty the frame is
             // dropped. Unregistered types pass through unlimited.
             if !p2p_rate_limiter.try_acquire(frame.ty.as_byte()) {
-                debug!(ty = ?frame.ty, "P2P rate limit: dropping frame");
                 if let Some(m) = &self.metrics {
                     m.inc_p2p_rate_limited();
                 }
-                // A dropped SYNC_BLOCK_CHAIN must not leave the peer
-                // waiting: java-tron's `SyncBlockChainMsgHandler.check`
-                // answers an over-limit request with a disconnect, never
-                // with silence, and the requester has no retry — it sits
-                // on `syncChainRequested` until `PeerStatusCheck` gives up
-                // (TIME_OUT after 10 s from 4.8.3, after the 30 s
-                // block-update timeout before). Close now instead.
-                if rate_limited_frame_closes_connection(frame.ty) {
-                    return PeerOutcome::PeerFailure(
-                        "peer's SyncBlockChain exceeded the rate limit; \
-                         disconnecting (java BAD_PROTOCOL)"
-                            .to_string(),
-                    );
+                // An over-limit SYNC_BLOCK_CHAIN must not leave the peer
+                // waiting: the requester has no retry and sits on
+                // `syncChainRequested` until its `PeerStatusCheck` gives up
+                // (TIME_OUT once nothing moved for the 30 s block-update
+                // timeout). java answers it with a disconnect; we answer
+                // it late instead — the next permit is at most one
+                // refill interval away (1/3 s at the default rate), far
+                // inside that budget, and the connection to a peer that
+                // is merely quick survives. Only a wait no sane rate
+                // produces still closes the connection.
+                match over_limit_action(
+                    frame.ty,
+                    p2p_rate_limiter.time_to_permit(frame.ty.as_byte()),
+                ) {
+                    OverLimit::Drop => {
+                        debug!(ty = ?frame.ty, "P2P rate limit: dropping frame");
+                        continue;
+                    }
+                    OverLimit::AnswerAfter(wait) => {
+                        debug!(
+                            peer,
+                            wait_ms = wait.as_millis() as u64,
+                            "P2P rate limit: delaying the answer to SyncBlockChain"
+                        );
+                        tokio::time::sleep(wait).await;
+                        // This loop is the bucket's only taker, so the
+                        // permit waited for is there; if it is not, serve
+                        // anyway rather than leave the peer without a reply.
+                        let _ = p2p_rate_limiter.try_acquire(frame.ty.as_byte());
+                    }
+                    OverLimit::Close => {
+                        return PeerOutcome::PeerFailure(
+                            "peer's SyncBlockChain exceeded the rate limit; \
+                             disconnecting (java BAD_PROTOCOL)"
+                                .to_string(),
+                        );
+                    }
                 }
-                continue;
             }
 
             // M-22b: trace every inbound frame so the exact post-handshake
@@ -4740,6 +4925,18 @@ impl SyncDriver {
                                 my_window.push((b.number, id));
                                 if BlockId::from_raw(id).num() as i64 == b.number {
                                     ahead_peer.note_advertised(b.number);
+                                    // A listed block is shown, like an
+                                    // advertised one: it counts for this
+                                    // peer's currency and the network tip,
+                                    // inside the same sane window.
+                                    if b.number > head_now
+                                        && b.number <= head_now + SANE_TIP_AHEAD
+                                    {
+                                        my_peer_tip = my_peer_tip.max(b.number);
+                                        if let Some(l) = &self.leadership {
+                                            l.observe_network_tip(b.number);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4783,6 +4980,7 @@ impl SyncDriver {
                             if let Ok(raw) = <[u8; 32]>::try_from(b.hash.as_slice()) {
                                 if BlockId::from_raw(raw).num() as i64 == b.number {
                                     ahead_peer.note_advertised(b.number);
+                                    my_peer_tip = my_peer_tip.max(b.number);
                                 }
                             }
                             pending_fetch_queue.push_back(b.hash.clone());
@@ -4811,7 +5009,44 @@ impl SyncDriver {
                     // gated on `tip_test`, but the spin happens in normal
                     // sync too — every caught-up peer and every dead-end
                     // peer we briefly lead from.)
+                    if inventory_contradicts_announced_head(
+                        chain_inv.ids.len(),
+                        chain_inv.remain_num,
+                        peer_head,
+                        self.head_number(),
+                    ) {
+                        // The peer's Hello put its head above ours, yet it
+                        // lists nothing after our head. It can never feed
+                        // us, while its claimed head keeps it retained as an
+                        // "ahead" peer and eligible to lead: as leader it
+                        // answers every re-poll the same way and the node
+                        // stands still behind the tip with real offers from
+                        // other connections unused. Drop it and skip it in
+                        // rotation.
+                        info!(
+                            peer,
+                            announced_head = peer_head,
+                            our_head = self.head_number(),
+                            "peer announced a head above ours but offers no block after \
+                             our head; dropping it and rotating"
+                        );
+                        if let Some(ps) = &self.peer_state {
+                            ps.mark_avoid(peer, crate::peer_state::AVOID_BEHIND_MS);
+                        }
+                        if am_leader {
+                            self.release_leadership(peer);
+                        }
+                        return PeerOutcome::CaughtUp;
+                    }
                     if appended == 0 && chain_inv.remain_num == 0 {
+                        // This peer has nothing after our head. While that
+                        // holds, a peer that announced a higher head may
+                        // take the lead after a short grace.
+                        if am_leader {
+                            if let Some(l) = &self.leadership {
+                                l.note_exhausted(peer);
+                            }
+                        }
                         // Dead-end detection: an empty inventory means we've
                         // caught up to THIS peer's head. If our head is still
                         // far behind wall-clock, this peer is a laggard/lite
@@ -5730,12 +5965,8 @@ impl SyncDriver {
         // Read through the pipeline view: the producer account may have been
         // touched by the immediately-preceding block, whose commit can still
         // be in flight mid-drain.
-        let expected = match expected_block_signer(block, self.exec_state_view()) {
-            Ok(addr) => addr,
-            Err(e) => return AcceptOutcome::RejectedValidation(format!("witness sig: {e}")),
-        };
-        if let Err(e) = verify_witness_signature(block, Some(&expected)) {
-            return AcceptOutcome::RejectedValidation(format!("witness sig: {e:?}"));
+        if let Err(e) = tron_executor::verify_block_signer(block, self.exec_state_view()) {
+            return AcceptOutcome::RejectedValidation(format!("witness sig: {e}"));
         }
 
         // DPoS consensus gate — java `DposService.validBlock`. A block can be
@@ -7850,12 +8081,56 @@ pub fn chain_inventory_ends_below_announced_head(
     remain == 0 && ids.last().is_some_and(|last| (last.num() as i64) < announced_head)
 }
 
-/// Whether dropping a rate-limited inbound frame of type `ty` must also close
-/// the connection. `SyncBlockChain` is a request whose sender waits for the
-/// reply and does not retry, so it is never dropped silently; every other
-/// limited type keeps the plain drop.
-fn rate_limited_frame_closes_connection(ty: MessageType) -> bool {
-    ty == MessageType::SyncBlockChain
+/// `true` when a peer's `BlockChainInventory` says "nothing after your head"
+/// (at most the shared block, `remain 0`) although its Hello announced a
+/// head more than one block above our current head. Heads only grow, so an
+/// honest peer in that position lists the blocks between; one block of slack
+/// covers a head that was replaced by a sibling since the Hello. An unknown
+/// Hello head (`-1`) never matches.
+fn inventory_contradicts_announced_head(
+    ids: usize,
+    remain: i64,
+    hello_head: i64,
+    our_head: i64,
+) -> bool {
+    remain == 0 && ids <= 1 && hello_head > our_head + 1
+}
+
+/// Whether a driver that is not the leader may try for the slot: eligible
+/// always; and, when the slot is held (so it can only be taken from a
+/// stalled leader), its peer must have shown a block above our head.
+fn may_claim_leadership(eligible: bool, proven: bool, slot_led: bool) -> bool {
+    eligible && (proven || !slot_led)
+}
+
+/// What to do with an inbound frame that is over its rate limit.
+#[derive(Debug, PartialEq)]
+enum OverLimit {
+    /// Ignore the frame (java's plain drop).
+    Drop,
+    /// Serve it once the next permit is due.
+    AnswerAfter(Duration),
+    /// Close the connection.
+    Close,
+}
+
+/// Longest an over-limit `SyncBlockChain` answer is held back. The default
+/// rate needs a third of a second; a requester gives up after tens of
+/// seconds. Beyond this the limit was configured to refuse, not to pace.
+const SYNC_REQUEST_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// `SyncBlockChain` is a request whose sender waits for the reply and does
+/// not retry, so it is never dropped silently: it is answered late, or the
+/// connection is closed when the wait (`time_to_permit` of its bucket) is
+/// unreasonable. Every other limited type keeps the plain drop.
+fn over_limit_action(ty: MessageType, time_to_permit: Option<Duration>) -> OverLimit {
+    if ty != MessageType::SyncBlockChain {
+        return OverLimit::Drop;
+    }
+    match time_to_permit {
+        Some(wait) if wait <= SYNC_REQUEST_MAX_DELAY => OverLimit::AnswerAfter(wait),
+        _ => OverLimit::Close,
+    }
 }
 
 /// Serve an inbound `FetchInvData` request by looking up each
@@ -8266,6 +8541,14 @@ fn is_expected_peer_failure(reason: &str) -> bool {
         || reason.contains("RECENT_DISCONNECT")       // peer's reconnect cooldown
         || reason.contains("DISCOVER_MODE")           // peer is discovery-only
         || reason.contains("TIME_OUT")                // peer-side idle/ping timeout
+}
+
+/// Whether a failure is "a peer named in our configuration is not listening".
+/// Such a peer is redialed at the fixed initial interval: `configured` is true
+/// for a driver bound to configured peers (it has no discovery pool), and a
+/// `dial:` reason means no TCP connection was established.
+fn is_configured_peer_unreachable(configured: bool, reason: &str) -> bool {
+    configured && reason.starts_with("dial:")
 }
 
 /// Per-peer backoff: `initial × 2^failures`, capped at 5 minutes.
@@ -8770,6 +9053,7 @@ mod trx_inventory_tests {
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
         let priv_key = {
             let mut k = [0u8; 32];
@@ -9067,6 +9351,7 @@ mod trx_inventory_tests {
                     ..Default::default()
                 }),
                 witness_signature: vec![],
+                pq_auth_sig: None,
             }),
             transactions: vec![],
         };
@@ -9620,13 +9905,127 @@ mod solidify_tests {
         assert!(!chain_inventory_ends_below_announced_head(&[], 0, 25));
     }
 
-    /// Only the request a peer waits on turns a rate-limit drop into a
-    /// disconnect; the other limited types keep java's plain drop.
+    /// A free slot goes to any eligible peer; a held one (takeable only
+    /// when its leader stalls) only to a peer that has shown a block above
+    /// our head. The field case: a stalled leader replaced by a peer that
+    /// was itself behind us.
     #[test]
-    fn only_a_rate_limited_sync_request_closes_the_connection() {
-        assert!(rate_limited_frame_closes_connection(MessageType::SyncBlockChain));
-        assert!(!rate_limited_frame_closes_connection(MessageType::FetchInvData));
-        assert!(!rate_limited_frame_closes_connection(MessageType::P2pDisconnect));
+    fn stalled_leader_is_replaced_only_by_a_peer_that_has_shown_a_block() {
+        assert!(may_claim_leadership(true, false, false), "free slot, eligible");
+        assert!(may_claim_leadership(true, true, false));
+        assert!(!may_claim_leadership(true, false, true), "held slot, nothing shown");
+        assert!(may_claim_leadership(true, true, true), "held slot, block shown");
+        assert!(!may_claim_leadership(false, true, false), "ineligible never claims");
+        assert!(!may_claim_leadership(false, true, true));
+
+        let l = SyncLeadership::new();
+        assert!(!l.is_led());
+        assert!(l.claim_or_check("silent", Duration::ZERO, may_claim_leadership(true, false, l.is_led())));
+        assert!(l.is_led());
+        // Stalled at once (stale = 0), but the challenger has shown nothing.
+        assert!(!l.claim_or_check("behind", Duration::ZERO, may_claim_leadership(true, false, l.is_led())));
+        assert!(l.claim_or_check("feeder", Duration::ZERO, may_claim_leadership(true, true, l.is_led())));
+    }
+
+    /// Two nodes restarted together, equally behind: each takes the other as
+    /// its source and gets "nothing after your head". A peer that announced
+    /// a higher head then takes the lead after the grace — not before it,
+    /// not from a leader that still gives blocks, and not twice in a row
+    /// within the cooldown.
+    #[test]
+    fn a_leader_with_nothing_to_give_yields_to_a_peer_that_announced_more() {
+        let grace = Duration::from_millis(40);
+        let l = SyncLeadership::new();
+        assert!(l.claim_or_check("equal", LEADERSHIP_STALE, true));
+
+        // The leader has not said it is empty: an announcement takes nothing.
+        std::thread::sleep(grace);
+        assert!(!l.claim_from_exhausted("ahead", grace, Duration::ZERO));
+
+        // It says so; the grace runs from its last block (here: its claim).
+        l.note_exhausted("equal");
+        assert!(!l.claim_from_exhausted("ahead", Duration::from_secs(3600), Duration::ZERO));
+        assert!(l.claim_from_exhausted("ahead", grace, Duration::ZERO));
+        assert!(l.claim_or_check("ahead", LEADERSHIP_STALE, false), "the slot is its own now");
+        assert!(!l.claim_or_check("equal", LEADERSHIP_STALE, true));
+
+        // The new leader starts unexhausted; a word from the old one changes nothing.
+        l.note_exhausted("equal");
+        std::thread::sleep(grace);
+        assert!(!l.claim_from_exhausted("third", grace, Duration::ZERO));
+
+        // A leader that then delivers a block is no longer exhausted.
+        l.note_exhausted("ahead");
+        l.note_progress("ahead");
+        std::thread::sleep(grace);
+        assert!(!l.claim_from_exhausted("third", grace, Duration::ZERO));
+
+        // Exhausted again, but the slot changed hands too recently.
+        l.note_exhausted("ahead");
+        std::thread::sleep(grace);
+        assert!(!l.claim_from_exhausted("third", grace, Duration::from_secs(3600)));
+        assert!(l.claim_from_exhausted("third", grace, Duration::ZERO));
+
+        // A free slot is not this rule's business.
+        l.release("third");
+        assert!(!l.claim_from_exhausted("fourth", Duration::ZERO, Duration::ZERO));
+    }
+
+    /// The request a peer waits on is answered late, not dropped and not
+    /// refused; the connection closes only when the wait is unreasonable.
+    /// The other limited types keep java's plain drop.
+    #[test]
+    fn over_limit_sync_request_is_answered_late_and_others_are_dropped() {
+        let sync = MessageType::SyncBlockChain;
+        let limiter = crate::p2p_rate_limiter::P2pRateLimiter::new();
+        limiter.register(sync.as_byte(), 3.0);
+        assert!(limiter.try_acquire(sync.as_byte()));
+        assert!(!limiter.try_acquire(sync.as_byte()));
+        // At 3 per second the next permit is at most a third of a second away.
+        let wait = limiter.time_to_permit(sync.as_byte()).unwrap();
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(334), "{wait:?}");
+        assert_eq!(over_limit_action(sync, Some(wait)), OverLimit::AnswerAfter(wait));
+        // Margin for the float arithmetic of the refill, not for timing.
+        std::thread::sleep(wait + Duration::from_millis(20));
+        assert!(limiter.try_acquire(sync.as_byte()), "the permit waited for is there");
+
+        assert_eq!(
+            over_limit_action(sync, Some(SYNC_REQUEST_MAX_DELAY)),
+            OverLimit::AnswerAfter(SYNC_REQUEST_MAX_DELAY)
+        );
+        assert_eq!(
+            over_limit_action(sync, Some(SYNC_REQUEST_MAX_DELAY + Duration::from_millis(1))),
+            OverLimit::Close
+        );
+        // A rate of zero never refills: refuse.
+        limiter.register(sync.as_byte(), 0.0);
+        assert!(limiter.try_acquire(sync.as_byte()));
+        assert_eq!(
+            over_limit_action(sync, limiter.time_to_permit(sync.as_byte())),
+            OverLimit::Close
+        );
+        assert_eq!(
+            over_limit_action(MessageType::FetchInvData, Some(Duration::from_millis(10))),
+            OverLimit::Drop
+        );
+        assert_eq!(over_limit_action(MessageType::P2pDisconnect, None), OverLimit::Drop);
+    }
+
+    /// The case from the field: Hello head 88776108, our head 88776100, and
+    /// the peer's inventory is the shared block alone.
+    #[test]
+    fn empty_inventory_from_a_peer_that_announced_a_higher_head_is_a_contradiction() {
+        assert!(inventory_contradicts_announced_head(1, 0, 88_776_108, 88_776_100));
+        assert!(inventory_contradicts_announced_head(0, 0, 88_776_108, 88_776_100));
+        // We caught up with what it announced: an ordinary peer at the tip.
+        assert!(!inventory_contradicts_announced_head(1, 0, 88_776_108, 88_776_108));
+        assert!(!inventory_contradicts_announced_head(1, 0, 88_776_108, 88_776_107));
+        assert!(!inventory_contradicts_announced_head(1, 0, 88_776_100, 88_776_108));
+        // It does list blocks, or says more follow.
+        assert!(!inventory_contradicts_announced_head(9, 0, 88_776_108, 88_776_100));
+        assert!(!inventory_contradicts_announced_head(1, 5, 88_776_108, 88_776_100));
+        // Peer skipped its Hello head.
+        assert!(!inventory_contradicts_announced_head(1, 0, -1, 88_776_100));
     }
 
     #[test]
@@ -9658,6 +10057,7 @@ mod solidify_tests {
                     ..Default::default()
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
         }
     }
@@ -10101,6 +10501,29 @@ mod peer_failure_log_tests {
     }
 
     #[test]
+    fn only_an_unreachable_configured_peer_is_redialed_at_the_fixed_interval() {
+        // A configured peer that is not listening: fixed interval.
+        assert!(crate::sync::is_configured_peer_unreachable(
+            true,
+            "dial: Connection refused (os error 111)"
+        ));
+        // A discovered peer keeps the growing backoff.
+        assert!(!crate::sync::is_configured_peer_unreachable(
+            false,
+            "dial: Connection refused (os error 111)"
+        ));
+        // A configured peer that answered and turned us away keeps it too:
+        // there the other side does count our attempts.
+        for r in [
+            "peer app-disconnected code=4 (TOO_MANY_PEERS)",
+            "peer app-disconnected code=2 (BAD_PROTOCOL)",
+            "handshake: connection closed before peer Hello arrived",
+        ] {
+            assert!(!crate::sync::is_configured_peer_unreachable(true, r), "{r}");
+        }
+    }
+
+    #[test]
     fn expected_churn_is_quiet_real_rejections_are_loud() {
         // Unreachable / full / deduped peers → expected churn (debug).
         for r in [
@@ -10131,7 +10554,7 @@ mod leadership_tests {
     //! Single-active-syncer coordination (`SyncLeadership`): exactly one
     //! driver leads at a time; a standby takes over only after the leader
     //! stalls past the threshold or releases.
-    use super::SyncLeadership;
+    use super::{resume_needs_fresh_context, SyncLeadership};
     use std::time::Duration;
 
     const STALE: Duration = Duration::from_millis(40);
@@ -10188,6 +10611,26 @@ mod leadership_tests {
         l.note_progress("B");
         std::thread::sleep(STALE / 2 + Duration::from_millis(10));
         assert!(l.claim_or_check("B", STALE, true), "A's timer was untouched, so B preempts");
+    }
+
+    /// Going back to its own sync is told to the drivers once, and the leader
+    /// starts afresh only when the node is well below the tip (seen on
+    /// mainnet: 9 400 blocks below, standing for 2.5 minutes until the
+    /// watchdog reset it); at the tip the next block simply continues.
+    #[test]
+    fn return_to_own_sync_is_taken_once_and_resets_only_far_below_the_tip() {
+        let l = SyncLeadership::new();
+        assert!(!l.take_own_sync_resumes());
+        l.note_own_sync_resumes();
+        assert!(l.take_own_sync_resumes());
+        assert!(!l.take_own_sync_resumes());
+
+        assert!(resume_needs_fresh_context(88_773_289, 88_782_700));
+        assert!(resume_needs_fresh_context(100, 121));
+        assert!(!resume_needs_fresh_context(100, 120));
+        assert!(!resume_needs_fresh_context(88_786_039, 88_786_041));
+        // A tip estimate that was never raised is not "far below".
+        assert!(!resume_needs_fresh_context(100, 0));
     }
 
     /// The fleet-wide head-idle clock ignores leadership churn: a standby
@@ -10400,6 +10843,7 @@ mod pipelined_apply_tests {
                     account_state_root: Vec::new(),
                 }),
                 witness_signature: Vec::new(),
+                pq_auth_sig: None,
             }),
         };
         sign_block(&mut block, &ALICE_PRIV).expect("sign");

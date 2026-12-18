@@ -39,7 +39,11 @@ pub(super) async fn work<T: Send + 'static>(
 struct Service {
     runtime: Arc<AssistRuntime>,
     shutdown: crate::ShutdownSignal,
+    /// The tasks of the links peers opened to us. The listener task waits for
+    /// them at stop: a closing link still changes the mode and the source.
+    links: Links,
 }
+type Links = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 #[tonic::async_trait]
 impl AssistedSync for Service {
     type LinkStream = Out;
@@ -65,13 +69,17 @@ impl AssistedSync for Service {
         let (tx, rx) = mpsc::channel(4);
         let runtime = self.runtime.clone();
         let shutdown = self.shutdown.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(error) =
                 link(runtime, peer, Box::pin(request.into_inner()), tx, shutdown).await
             {
                 tracing::warn!(%error,"assisted inbound link closed");
             }
         });
+        if let Ok(mut links) = self.links.lock() {
+            links.retain(|t| !t.is_finished());
+            links.push(task);
+        }
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 }
@@ -108,9 +116,11 @@ pub async fn start(
         let incoming = futures::stream::unfold(listener, |listener| async {
             Some((listener.accept().await.map(|(socket, _)| socket), listener))
         });
+        let links = Links::default();
         let service = AssistedSyncServer::new(Service {
             runtime: runtime.clone(),
             shutdown: shutdown.clone(),
+            links: links.clone(),
         })
         .max_decoding_message_size(runtime.config.max_block_bytes + 1024)
         .max_encoding_message_size(runtime.config.max_block_bytes + 1024);
@@ -125,17 +135,27 @@ pub async fn start(
         handles.push(tokio::spawn(async move {
             let mut receiver = stop.subscribe();
             let trigger = stop.clone();
-            if let Err(error) = server
-                .add_service(service)
-                .serve_with_incoming_shutdown(incoming, async move {
-                    if !stop.is_shutdown() {
-                        let _ = receiver.recv().await;
+            // Dropped at shutdown: the peers' connections are not waited for.
+            // Our own link tasks are (below) — each sees the same stop and
+            // leaves at once, after putting the source and mode in order.
+            let serve = server.add_service(service).serve_with_incoming(incoming);
+            let stopped = async move {
+                if !stop.is_shutdown() {
+                    let _ = receiver.recv().await;
+                }
+            };
+            tokio::select! {
+                served = serve => {
+                    if let Err(error) = served {
+                        tracing::error!(%error,"assisted TLS listener failed");
+                        trigger.shutdown();
                     }
-                })
-                .await
-            {
-                tracing::error!(%error,"assisted TLS listener failed");
-                trigger.shutdown();
+                }
+                _ = stopped => {}
+            }
+            let open = links.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+            for link in open {
+                let _ = link.await;
             }
         }));
     }
@@ -162,7 +182,7 @@ pub async fn start(
         handles.push(tokio::spawn(async move{
             let mut receiver=stop.subscribe();
             while !stop.is_shutdown(){
-                let result=async{
+                let opened=async{
                     let channel=endpoint.connect().await.map_err(|e|e.to_string())?;
                     let (tx,rx)=mpsc::channel::<Result<w::Frame,Status>>(4);
                     let outbound=ReceiverStream::new(rx).filter_map(|x|async{x.ok()});
@@ -173,12 +193,20 @@ pub async fn start(
                     // connection direction follows exactly the same protocol.
                     send_hello(&rt,&peer,&tx).await?;
                     let incoming=client.link(outbound).await.map_err(|e|e.to_string())?.into_inner();
-                    link_inner(rt.clone(),peer.clone(),Box::pin(incoming),tx,stop.clone()).await
+                    Ok::<_,String>((incoming,tx))
                 };
-                tokio::select!{
-                    result=result=>if let Err(error)=result {tracing::warn!(peer=%peer.id,%error,"assisted dial link closed");},
+                // Only the dial is abandoned at stop. An open link sees the
+                // stop itself and is let finish: dropped half way, its closing
+                // step would run on with nobody waiting for it.
+                let opened=tokio::select!{
+                    opened=opened=>opened,
                     _=receiver.recv()=>break,
-                }
+                };
+                let result=match opened{
+                    Ok((incoming,tx))=>link_inner(rt.clone(),peer.clone(),Box::pin(incoming),tx,stop.clone()).await,
+                    Err(error)=>Err(error),
+                };
+                if let Err(error)=result {tracing::warn!(peer=%peer.id,%error,"assisted dial link closed");}
                 tokio::select!{_=tokio::time::sleep(Duration::from_secs(5))=>{},_=receiver.recv()=>break}
             }
         }));
@@ -216,8 +244,15 @@ async fn link_inner(
     tx: Tx,
     stop: crate::ShutdownSignal,
 ) -> Result<(), String> {
-    let first = tokio::time::timeout(Duration::from_secs(10), input.next())
-        .await
+    let mut stopping = stop.subscribe();
+    if stop.is_shutdown() {
+        return Ok(());
+    }
+    let first = tokio::select! {
+        first = tokio::time::timeout(Duration::from_secs(10), input.next()) => first,
+        _ = stopping.recv() => return Ok(()),
+    };
+    let first = first
         .map_err(|_| "Hello timeout")?
         .ok_or("peer disconnected before Hello")?
         .map_err(|e| e.to_string())?;

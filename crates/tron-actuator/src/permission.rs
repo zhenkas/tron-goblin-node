@@ -58,6 +58,8 @@ pub enum PermissionError {
     DuplicateSigner(Address),
     #[error("sum of signer weights ({weight}) < threshold ({threshold})")]
     BelowThreshold { weight: i64, threshold: i64 },
+    #[error("{0}")]
+    PostQuantum(&'static str),
     #[error("couldn't decode owner from contract: {0}")]
     DecodeOwner(&'static str),
 }
@@ -73,7 +75,7 @@ pub fn check_transaction_permission(
     contract: &Contract,
     contract_type: ContractType,
 ) -> Result<(), PermissionError> {
-    check_transaction_permission_inner(accounts, dyn_props, tx, contract, contract_type, None)
+    check_transaction_permission_inner(accounts, dyn_props, tx, contract, contract_type, None, None)
 }
 
 /// Like [`check_transaction_permission`] but consumes signer addresses
@@ -87,7 +89,9 @@ pub fn check_transaction_permission(
 /// replaces; all structural checks still run first and in the same order,
 /// so a recovery error surfaces at exactly the same point (step 4) it
 /// would have inline. This keeps the validation outcome byte-identical to
-/// the serial path.
+/// the serial path. `tx_id` is the id those signers were recovered against
+/// (the wire id where the caller has it); post-quantum signatures are
+/// verified over the same bytes.
 pub fn check_transaction_permission_with_signers(
     accounts: &AccountStore,
     dyn_props: &DynamicPropertiesStore,
@@ -95,6 +99,7 @@ pub fn check_transaction_permission_with_signers(
     contract: &Contract,
     contract_type: ContractType,
     precomputed: &Result<Vec<Address>, String>,
+    tx_id: &[u8; 32],
 ) -> Result<(), PermissionError> {
     check_transaction_permission_inner(
         accounts,
@@ -103,6 +108,7 @@ pub fn check_transaction_permission_with_signers(
         contract,
         contract_type,
         Some(precomputed),
+        Some(tx_id),
     )
 }
 
@@ -113,16 +119,27 @@ fn check_transaction_permission_inner(
     contract: &Contract,
     contract_type: ContractType,
     precomputed: Option<&Result<Vec<Address>, String>>,
+    tx_id: Option<&[u8; 32]>,
 ) -> Result<(), PermissionError> {
     // === 0. Quick structural checks. ===
     let sigs = &tx.signature;
-    if sigs.is_empty() {
+    // Post-quantum signatures exist only where the chain's software knows
+    // them; elsewhere the field is an unknown one and is not looked at.
+    let pq_sigs = tron_chainbase::fork::pq_signatures(tx);
+    if !pq_sigs.is_empty() && !dyn_props.any_pq_scheme_allowed() {
+        return Err(PermissionError::PostQuantum(
+            "pq_auth_sig not allowed: no post-quantum scheme is activated",
+        ));
+    }
+    // java `getTotalSignatureCount`: both kinds count toward the limits.
+    let signature_count = sigs.len() + pq_sigs.len();
+    if signature_count == 0 {
         return Err(PermissionError::MissingSignature);
     }
     let total_sign_num = dyn_props.get_long(b"TOTAL_SIGN_NUM").unwrap_or(5);
-    if sigs.len() as i64 > total_sign_num {
+    if signature_count as i64 > total_sign_num {
         return Err(PermissionError::TooManySigs {
-            got: sigs.len(),
+            got: signature_count,
             cap: total_sign_num,
         });
     }
@@ -225,6 +242,49 @@ fn check_transaction_permission_inner(
         }
         total_weight = total_weight.saturating_add(key.weight);
     }
+
+    // === 5. Post-quantum signers (java `validatePQSignatureGetWeight`). ===
+    // They add to the same weight: a key of the permission is named by the
+    // address its public key derives to, and may sign once, by either kind.
+    if !pq_sigs.is_empty() {
+        if pq_sigs.len() > permission.keys.len() {
+            return Err(PermissionError::MoreSigsThanKeys {
+                got: pq_sigs.len(),
+                keys: permission.keys.len(),
+            });
+        }
+        let digest = match tx_id {
+            Some(id) => *id,
+            None => tron_types::tx_id(tx).map_err(|e| PermissionError::Recover(e.to_string()))?,
+        };
+        // java seeds its set with every ECDSA signer, whatever the era.
+        let mut signed: Vec<Address> = signers.to_vec();
+        for pq_sig in pq_sigs {
+            let scheme = tron_crypto::pq::PqScheme::from_wire(pq_sig.scheme)
+                .filter(|s| dyn_props.pq_scheme_allowed(*s))
+                .ok_or(PermissionError::PostQuantum("post-quantum scheme is not allowed"))?;
+            if pq_sig.public_key.len() != scheme.public_key_len()
+                || !scheme.signature_len_valid(pq_sig.signature.len())
+            {
+                return Err(PermissionError::PostQuantum("public key or signature length mismatch"));
+            }
+            let signer = tron_crypto::pq::pq_address(&pq_sig.public_key);
+            if signed.contains(&signer) {
+                return Err(PermissionError::DuplicateSigner(signer));
+            }
+            let Some(key) = permission.keys.iter().find(|k| k.address == signer.as_bytes()) else {
+                return Err(PermissionError::SignerNotInPermission(signer));
+            };
+            if !tron_crypto::pq::pq_verify(scheme, &pq_sig.public_key, &digest, &pq_sig.signature) {
+                return Err(PermissionError::PostQuantum("pq sig invalid"));
+            }
+            total_weight = total_weight
+                .checked_add(key.weight)
+                .ok_or(PermissionError::PostQuantum("weight overflow"))?;
+            signed.push(signer);
+        }
+    }
+
     if total_weight < permission.threshold {
         return Err(PermissionError::BelowThreshold {
             weight: total_weight,

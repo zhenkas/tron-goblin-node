@@ -347,6 +347,10 @@ impl AssistRuntime {
             tracing::error!(%error,"processing statistics persistence failed");
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
+        if !assisted {
+            // The head moved under the sync drivers while blocks were imported.
+            self.leadership.note_own_sync_resumes();
+        }
         self.policy
             .lock()
             .map_err(|_| "policy poisoned")?
@@ -567,7 +571,7 @@ impl AssistRuntime {
                 .get(&delta.key)
                 .map_err(|e| e.to_string())?;
         }
-        if journal::before_digest_of(&local) != local.before_digest {
+        if !journal::before_digest_holds(&local) {
             self.state_refused(local.height);
             return Err("STATE_PREIMAGE_MISMATCH: snapshot/writes differ from donor".into());
         }
@@ -657,6 +661,25 @@ impl AssistRuntime {
         Ok(())
     }
 
+    /// Write chain state through the one commit boundary every executed
+    /// block uses (`tron_executor::commit_received_state`), never straight
+    /// into the base stores: manifests the executor retained are replayed at
+    /// the next start, and a direct write would be overwritten by them.
+    fn commit_state(&self, changes: Vec<(UndoStoreId, Vec<WriteOp>)>) -> Result<()> {
+        let data_dir = self.root.parent().ok_or("assist directory has no parent")?;
+        let checkpoint = tron_chainbase::CheckPointV2::new(data_dir);
+        let stores: Vec<_> = changes
+            .into_iter()
+            .map(|(id, ops)| (id, state_backend(&self.stores, id), ops))
+            .collect();
+        tron_executor::commit_received_state(
+            &stores,
+            &checkpoint,
+            &self.stores.to_state_backends(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     fn apply_prepared(&self, bundle: &wire::BlockBundle, recovery: bool) -> Result<()> {
         journal::verify_block(
             bundle,
@@ -710,14 +733,14 @@ impl AssistRuntime {
                 after: delta.after.clone(),
             });
         }
+        let mut received = Vec::with_capacity(batches.len());
         for (id, ops) in &batches {
-            state_backend(
-                &self.stores,
+            received.push((
                 UndoStoreId::from_u8(*id as u8).ok_or("unknown store")?,
-            )
-            .write_batch(ops)
-            .map_err(|e| e.to_string())?;
+                ops.clone(),
+            ));
         }
+        self.commit_state(received)?;
         // Auxiliary payloads are part of the SAME redo record, rather than
         // a best-effort hook after acknowledging the consensus state.
         self.write_auxiliary(bundle, &event)?;
@@ -1062,14 +1085,11 @@ impl AssistRuntime {
                         None => WriteOp::Delete(e.key),
                     });
             }
+            let mut reversed = Vec::with_capacity(batches.len());
             for (store, ops) in batches {
-                state_backend(
-                    &self.stores,
-                    UndoStoreId::from_u8(store).ok_or("invalid undo store")?,
-                )
-                .write_batch(&ops)
-                .map_err(|e| e.to_string())?;
+                reversed.push((UndoStoreId::from_u8(store).ok_or("invalid undo store")?, ops));
             }
+            self.commit_state(reversed)?;
             if let Some(raw) = self
                 .stores
                 .transaction_ret

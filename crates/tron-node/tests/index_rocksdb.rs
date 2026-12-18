@@ -82,6 +82,7 @@ fn transfer(priv_key: &[u8; 32], from: [u8; 21], to: [u8; 21], amount: i64, salt
             ..Default::default()
         }],
         unparsed_field10: None,
+        pq_auth_sig: Vec::new(),
     };
     tron_types::sign_transaction(&mut tx, priv_key).expect("sign");
     tx
@@ -109,6 +110,7 @@ fn build_block(
                 account_state_root: Vec::new(),
             }),
             witness_signature: Vec::new(),
+            pq_auth_sig: None,
         }),
         transactions: txs,
     };
@@ -591,10 +593,18 @@ fn firehose_repairs_and_unwinds_over_rocksdb_stores() {
     assert_eq!(w.counters().unwinds.load(std::sync::atomic::Ordering::Relaxed), 1);
     drop(w);
 
-    // Power loss: consensus recovered behind the log → UNWIND at open.
+    // The state is back at height 3 (power loss, or a restored snapshot) and
+    // the log, one block ahead, records the canonical block there: it is
+    // kept, and block 4 applied again is recognised, not appended twice.
     DynamicPropertiesStore::new(dyn_props.clone()).save_latest_block_header_number(3);
-    let _w = open();
-    assert_eq!(entries().last(), Some(&('U', 3)), "startup unwind to the recovered head");
+    let w = open();
+    persist(&b4b, &id4b, &ret4b);
+    w.on_block_applied(&b4b, &id4b, &ret4b).unwrap();
+    assert_eq!(
+        entries(),
+        vec![('A', 1), ('A', 2), ('A', 3), ('A', 4), ('U', 3), ('A', 4)]
+    );
+    assert_eq!(w.counters().unwinds.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 /// Firehose reconciliation is block-id-aware, not height-only, over the

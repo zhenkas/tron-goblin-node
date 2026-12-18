@@ -1934,6 +1934,7 @@ mod scan_tests {
             signature: vec![],
             ret: vec![],
             unparsed_field10: None,
+            pq_auth_sig: Vec::new(),
         };
 
         let block = Block {
@@ -1949,6 +1950,7 @@ mod scan_tests {
                     ..Default::default()
                 }),
                 witness_signature: vec![],
+                pq_auth_sig: None,
             }),
             transactions: vec![tx],
         };
