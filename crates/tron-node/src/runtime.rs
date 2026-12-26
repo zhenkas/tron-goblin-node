@@ -45,6 +45,16 @@ pub fn apply_process_limits(limits: &crate::config::LimitsConfig) -> Result<(), 
     Ok(())
 }
 
+/// Keep the link to the program that reads this node, where `[uplink]` names
+/// one. It only lends the endpoints the node opens anyway, holds no state and
+/// is dropped with the runtime.
+pub fn keep_uplink(rt: &tokio::runtime::Handle, config: &NodeConfig) {
+    if let Some(link) = config.uplink.clone() {
+        let report: uplink::Report = Arc::new(|line: &str| info!("{line}"));
+        rt.spawn(uplink::dial_forever(link, report));
+    }
+}
+
 /// Build the node's tokio runtime with the thread counts from `[limits]`.
 pub fn build_tokio_runtime(
     limits: &crate::config::LimitsConfig,
@@ -4242,5 +4252,71 @@ mod shutdown_signal_tests {
             waited.is_ok(),
             "guarded wait must not block when shutdown already fired"
         );
+    }
+
+    /// The node dials the reader named in `[uplink]`, and the reader finds the
+    /// lent endpoint on a loopback port of its own.
+    #[tokio::test]
+    async fn the_reader_named_in_uplink_is_dialed_and_reaches_the_lent_endpoint() {
+        use super::{Arc, Duration, NodeConfig, keep_uplink};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        mod certs {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../uplink/src/test_certs.rs"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pem = |name: &str| dir.path().join(name);
+        for (name, text) in [
+            ("a.pem", certs::LISTENER_CERT),
+            ("a.key", certs::LISTENER_KEY),
+            ("b.pem", certs::NODE_CERT),
+            ("b.key", certs::NODE_KEY),
+        ] {
+            std::fs::write(pem(name), text).unwrap();
+        }
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let lent = tokio::net::TcpListener::bind(any).await.unwrap();
+        let http = lent.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = lent.accept().await {
+                let _ = stream.write_all(b"the node").await;
+            }
+        });
+        let reader = uplink::listen(
+            uplink::ListenConfig {
+                listen: any,
+                cert_file: pem("a.pem"),
+                key_file: pem("a.key"),
+                node_cert_file: pem("b.pem"),
+                services: [("http".to_owned(), any)].into(),
+            },
+            Arc::new(|_: &str| {}),
+        )
+        .await
+        .unwrap();
+        let mut config = NodeConfig::default();
+        keep_uplink(&tokio::runtime::Handle::current(), &config);
+        config.uplink = Some(uplink::DialConfig {
+            server: reader.listen.to_string(),
+            server_cert_file: pem("a.pem"),
+            cert_file: pem("b.pem"),
+            key_file: pem("b.key"),
+            services: [("http".to_owned(), http)].into(),
+        });
+        keep_uplink(&tokio::runtime::Handle::current(), &config);
+        let told = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                // Before the node has dialed, a use of the port ends empty.
+                let mut use_of = tokio::net::TcpStream::connect(reader.services["http"]).await.unwrap();
+                let mut said = Vec::new();
+                let _ = use_of.read_to_end(&mut said).await;
+                if !said.is_empty() {
+                    return said;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the node dials the reader");
+        assert_eq!(told, b"the node");
     }
 }

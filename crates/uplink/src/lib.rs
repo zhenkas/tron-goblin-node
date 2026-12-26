@@ -649,47 +649,13 @@ async fn control(stream: Tls, peer: SocketAddr, shared: Arc<Mutex<Shared>>, repo
 }
 
 #[cfg(test)]
+mod test_certs;
+#[cfg(test)]
 mod tests {
+    use super::test_certs::*;
     use super::*;
 
-    // Throwaway certificates and keys made for these tests only
-    // (`openssl req -x509 -newkey ec …`); they guard nothing.
-    const LISTENER_CERT: &str = "-----BEGIN CERTIFICATE-----
-MIIBgjCCASmgAwIBAgIUM2HM2sw2JfhOrbSpxyvfJqQQykAwCgYIKoZIzj0EAwIw
-FjEUMBIGA1UEAwwLdXBsaW5rLXRlc3QwIBcNMjYxMjE3MjMwODI4WhgPMjEyNjEx
-MjMyMzA4MjhaMBYxFDASBgNVBAMMC3VwbGluay10ZXN0MFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEtVTnPaGsP06bdbSLJyKsWxS/zvajRmsHVZYmS8PysgNQ/+Et
-eHBZbZRbatpwbsrslK6DOSq5LJxVYHI0BrAjM6NTMFEwHQYDVR0OBBYEFKDtgNLU
-u8duGa0OVcyhMTD3IO4BMB8GA1UdIwQYMBaAFKDtgNLUu8duGa0OVcyhMTD3IO4B
-MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgZ3ekYSS+Vqi+w9ZO
-x9kcvzVXxTjfqUg443Z9ZJGsELgCIDn5lDSSG5Bp/IjxBgw4eAIX+z4VqVyz6TaE
-xUfIk3ae
------END CERTIFICATE-----
-";
-    const LISTENER_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgND9Fb6mvyyZtObmd
-ekglTj5/1rzKbDL3SU/vdzOHH5ehRANCAAS1VOc9oaw/Tpt1tIsnIqxbFL/O9qNG
-awdVliZLw/KyA1D/4S14cFltlFtq2nBuyuyUroM5KrksnFVgcjQGsCMz
------END PRIVATE KEY-----
-";
-    const NODE_CERT: &str = "-----BEGIN CERTIFICATE-----
-MIIBjjCCATOgAwIBAgIUSeJQvvQHZ3E2or412jrbXdFg29swCgYIKoZIzj0EAwIw
-GzEZMBcGA1UEAwwQdXBsaW5rLXRlc3Qtbm9kZTAgFw0yNjEyMTcyMzMwNDRaGA8y
-MTI2MTEyMzIzMzA0NFowGzEZMBcGA1UEAwwQdXBsaW5rLXRlc3Qtbm9kZTBZMBMG
-ByqGSM49AgEGCCqGSM49AwEHA0IABCeskLqHZgwiB0GPL2LHf3h2rNNBaTDZymT8
-tXe/oJ3/KFuiLNJsSFzjM+GOG06ocUwI8J8+5m/cyYZHCn4LyDajUzBRMB0GA1Ud
-DgQWBBQFOEIRuFnXL1ixLK/JxM8oursvsjAfBgNVHSMEGDAWgBQFOEIRuFnXL1ix
-LK/JxM8oursvsjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQDv
-cldsfHI30IxSZmEEfQrwPChapgfMoHlX8b2g36WBcwIhAMiG+uOHKc3WNy/zXe8M
-cDT/wKKukCra0PmmkKSV4Fe4
------END CERTIFICATE-----
-";
-    const NODE_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpLprgWzU/cIjcMcE
-W4YYdMjyKeJHEWf+GhoSkgORMe+hRANCAAQnrJC6h2YMIgdBjy9ix394dqzTQWkw
-2cpk/LV3v6Cd/yhboizSbEhc4zPhjhtOqHFMCPCfPuZv3MmGRwp+C8g2
------END PRIVATE KEY-----
-";
+    // More of the same kind as in test_certs.rs: a program neither side knows.
     const STRANGER_CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBlTCCATugAwIBAgIUS3taTtR8TTuvdGE7Wd8daQ5zNGQwCgYIKoZIzj0EAwIw
 HzEdMBsGA1UEAwwUdXBsaW5rLXRlc3Qtc3RyYW5nZXIwIBcNMjYxMjE3MjMzMDQ0

@@ -1210,12 +1210,7 @@ fn run_start(args: &[String]) -> ExitCode {
         shutdown_sigint.shutdown();
     });
 
-    // The link only lends the endpoints the node opens anyway; it holds no
-    // state and is dropped with the runtime.
-    if let Some(link) = config.uplink.clone() {
-        let report: uplink::Report = std::sync::Arc::new(|line: &str| tracing::info!("{line}"));
-        rt.spawn(uplink::dial_forever(link, report));
-    }
+    tron_node::runtime::keep_uplink(rt.handle(), &config);
 
     let result: Result<(), RunError> =
         tron_node::runtime::run_to_exit(rt, run(config, shutdown));

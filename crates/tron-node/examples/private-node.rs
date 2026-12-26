@@ -64,6 +64,7 @@ async fn execute() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{} }
         signal.shutdown();
     });
+    tron_node::runtime::keep_uplink(&tokio::runtime::Handle::current(), &config);
     tron_node::run(config, shutdown).await?;
     Ok(())
 }

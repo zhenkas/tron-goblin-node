@@ -100,6 +100,11 @@ gRPC +2, metrics +3, P2P +4, ACK +5. Binds and peers are loopback; discovery is
 disabled; both P2P handshake layers use a distinct private network ID. Remote
 wallet access needs a separately configured authenticated TLS gateway.
 
+A node dials the program that reads it when its config has an `[uplink]` section,
+as a public node does (crate `uplink`): the reader listens, each side holds the
+other's certificate, and the reader finds the node's gRPC and HTTP on loopback
+ports of its own. In a private network both ends of the link must be loopback.
+
 ## Economic and timing profile
 
 Mainnet prices, TVM/governance flags, maintenance cadence and global resource

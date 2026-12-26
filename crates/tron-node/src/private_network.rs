@@ -222,6 +222,14 @@ pub fn profile(config: &NodeConfig) -> Result<Profile> {
             .manifest,
     )
 }
+/// Whether a private node's `[uplink]` stays on this machine: the reader it
+/// dials and all it lends.
+fn loopback_link(link: &uplink::DialConfig) -> bool {
+    link.server
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+        && link.services.values().all(|a| a.ip().is_loopback())
+}
 pub fn validate_config(config: &NodeConfig) -> Result<Profile> {
     if cfg!(feature = "devnet-fast") {
         return Err("private-network and devnet-fast are mutually exclusive".into());
@@ -254,6 +262,7 @@ pub fn validate_config(config: &NodeConfig) -> Result<Profile> {
                 !s.parse::<std::net::SocketAddr>()
                     .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
             })
+        || config.uplink.as_ref().is_some_and(|link| !loopback_link(link))
     {
         return Err("private profile requires isolated loopback endpoints, explicit peers, complete indexing and real ledger execution".into());
     }
@@ -763,6 +772,27 @@ mod tests {
         config.p2p.peers = vec!["8.8.8.8:18888".into()];
         assert!(validate_config(&config).is_err());
         config.p2p.peers = vec!["127.0.0.1:19104".into()];
+        // A link to a reader stays on this machine at both of its ends.
+        let link = |server: &str, lent: &str| {
+            Some(uplink::DialConfig {
+                server: server.into(),
+                server_cert_file: "reader.pem".into(),
+                cert_file: "node.pem".into(),
+                key_file: "node.key".into(),
+                services: [("http".to_owned(), lent.parse().unwrap())].into(),
+            })
+        };
+        config.uplink = link("127.0.0.1:19128", "127.0.0.1:19120");
+        validate_config(&config).unwrap();
+        for (server, lent) in [
+            ("203.0.113.7:19128", "127.0.0.1:19120"),
+            ("reader.example:19128", "127.0.0.1:19120"),
+            ("127.0.0.1:19128", "203.0.113.7:19120"),
+        ] {
+            config.uplink = link(server, lent);
+            assert!(validate_config(&config).is_err(), "{server} {lent}");
+        }
+        config.uplink = None;
         std::fs::create_dir_all(config.data_dir.join("database")).unwrap();
         assert!(
             validate_config(&config)
