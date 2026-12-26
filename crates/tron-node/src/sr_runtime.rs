@@ -943,7 +943,7 @@ fn selection_deadline(block_time: i64, now_ms: i64, started: std::time::Instant)
 /// generateBlock): exactly one contract, and a TAPOS reference to a block
 /// of this chain as of the parent. Without a block index there is no
 /// history to check against (tests). Public for the chain in memory
-/// (components/memnode), which makes its blocks by the same rules.
+/// (memnode), which makes its blocks by the same rules.
 pub fn producer_gate(
     tx: &tron_proto::Transaction,
     parent_number: i64,
