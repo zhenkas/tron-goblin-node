@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     tron_node::runtime::apply_process_limits(&limits)?;
     let runtime = tron_node::runtime::build_tokio_runtime(&limits)?;
-    let result = runtime.block_on(execute());
+    let result = tron_node::runtime::run_to_exit(runtime, execute());
     if let Err(error) = &result {
         tron_node::critical_notifications::terminal_failure(error);
     }

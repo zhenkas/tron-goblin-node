@@ -1277,7 +1277,7 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
             )
             .with_constant_call_timeout_ms(constant_call_timeout_ms)
             .with_pubsub(pubsub.clone());
-        // Producers have a separate apply loop; wallet gateways use a follower.
+        // A producer waits for no reader; wallet gateways use a follower.
         if config.witness.is_none() {
             rpc_state = rpc_state.with_committed_read_gate(leadership.committed_read_gate());
         }
@@ -1428,7 +1428,7 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
             // wall-clock budget must apply here exactly as it does on
             // the JSON-RPC and gRPC servers.
             .with_constant_call_timeout_ms(constant_call_timeout_ms);
-        // Producers have a separate apply loop; wallet gateways use a follower.
+        // A producer waits for no reader; wallet gateways use a follower.
         if config.witness.is_none() {
             http_state = http_state.with_committed_read_gate(leadership.committed_read_gate());
         }
@@ -1524,17 +1524,13 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
                 .flatten()
                 .unwrap_or_default();
         let sr_snapshot = tron_consensus::shared_from_current(initial_active);
-        #[cfg(feature = "private-network")]
-        let producer_khaos = shared_khaos.clone();
-        #[cfg(not(feature = "private-network"))]
-        let producer_khaos = Arc::new(tron_consensus::KhaosDb::new());
         let runtime = crate::sr_runtime::SrRuntime::new(
             stores.to_state_backends(),
             stores.blocks.clone(),
             stores.witness_schedule.clone(),
-            // Private producers share the canonical fork tree with peer
-            // drivers; a separate tree goes stale as local production advances.
-            producer_khaos,
+            // The canonical fork tree is shared with the peer drivers; a
+            // separate one goes stale as either side advances.
+            shared_khaos.clone(),
             tron_chainbase::BlockUndoStore::new(stores.block_undo.clone()),
             mempool.clone(),
             sr_identity,
@@ -1542,12 +1538,13 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
         )
         .with_metrics(metrics.clone())
         .with_exec_config(exec_config)
-        .with_pubsub(pubsub.clone());
+        .with_pubsub(pubsub.clone())
+        .with_shared_chain(leadership.clone());
         #[cfg(feature = "private-network")]
         let runtime = runtime.with_private_identities(
             crate::private_network::witness_identities(&config)
                 .map_err(|e| RunError::Configuration(e.to_string()))?
-        ).with_private_apply_lock(leadership.clone());
+        );
         // Witness HA: when a backup group is configured, run the UDP
         // keepalive election and gate production on MASTER status
         // (java BackupManager + BlockHandleImpl.BACKUP_IS_NOT_MASTER).
@@ -2262,8 +2259,8 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
         // applied, so the block it drained orphan-stashed and the head pinned
         // (the deep-bulk-sync wedge). With a single shared tree every push
         // goes into the same tree under the fleet apply lock, so a promoted
-        // leader's next block always links and executes. (The SR runtime keeps
-        // its own tree — separate apply path, witness mode only.)
+        // leader's next block always links and executes. (The SR runtime, in
+        // witness mode, shares the tree and the lock.)
         let shared_khaos = shared_khaos.clone();
 
         // Cooperative multi-peer fetch pool, shared by every driver: workers
@@ -2784,6 +2781,50 @@ mod exit_tests {
         });
         assert!(next_rx.recv_timeout(Duration::from_millis(500)).is_err());
     }
+
+    /// A gated read that comes to the apply lock after the exit took it never
+    /// returns; the program ends all the same.
+    #[test]
+    fn a_read_waiting_for_the_apply_lock_does_not_keep_the_process() {
+        let leadership = Arc::new(crate::sync::SyncLeadership::new());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = run_to_exit(rt, async move {
+                assert!(hold_apply_for_exit(leadership.clone()).await);
+                let gate = leadership.committed_read_gate();
+                // As the RPC servers run it: on a worker, in a blocking region.
+                tokio::spawn(async move {
+                    tokio::task::block_in_place(|| gate(&mut || Ok(serde_json::Value::Null)))
+                });
+                while !leadership.readers_waiting() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                7
+            });
+            let _ = ended_tx.send(answer);
+        });
+        assert_eq!(ended_rx.recv_timeout(Duration::from_secs(10)), Ok(7));
+    }
+}
+
+/// Run a node program to its end on `rt` and leave the runtime at once, without
+/// waiting for its threads. [`run`] already drained every durable-state task in
+/// its grace window, so only non-durable network/sampler stragglers remain, and
+/// one of them may never return: a gated read that came to the apply lock after
+/// [`hold_apply_for_exit`] took it for good. Dropping the runtime would wait for
+/// that read for ever. `shutdown_timeout` would keep leftover tasks running long
+/// enough to re-arm a timer against the closing runtime, panicking the worker
+/// ("a Tokio 1.x context was found, but it is being shutdown"); dropping them at
+/// the await point deregisters their timers cleanly.
+pub fn run_to_exit<F: std::future::Future>(rt: tokio::runtime::Runtime, program: F) -> F::Output {
+    let result = rt.block_on(program);
+    rt.shutdown_background();
+    result
 }
 
 /// How long a task may ignore the shutdown broadcast before it is aborted.

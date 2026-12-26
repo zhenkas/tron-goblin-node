@@ -1500,10 +1500,6 @@ pub struct SyncDriver {
     /// `accept_block` to decide between extension / dedup / orphan-
     /// stash / fork-switch.
     khaos: Arc<tron_consensus::KhaosDb>,
-    /// True once `khaos` has been seeded with our current head — set
-    /// in `accept_block` on the first push (when the chain is empty
-    /// at startup) or by `seed_khaos_from_head` after a restart.
-    khaos_started: bool,
     /// Optional process-wide inbound-bytes budget (N-3). When set, every
     /// dialed connection draws inbound frame bytes from this shared pool so
     /// the total buffered across all peers (outbound dialers + the inbound
@@ -1764,7 +1760,6 @@ impl SyncDriver {
             explore: None,
             mempool: None,
             khaos: Arc::new(tron_consensus::KhaosDb::new()),
-            khaos_started: false,
             last_progress_log: None,
             at_tip: false,
             inbound_budget: None,
@@ -1837,7 +1832,7 @@ impl SyncDriver {
     /// drivers in a node share one [`SyncLeadership`]; exactly one leads
     /// (requests + applies blocks) while the rest stand by. Without it,
     /// every driver applies the same blocks concurrently and races the
-    /// shared head. Omitted by tests / the SR runtime / single-peer setups,
+    /// shared head. Omitted by tests and single-peer setups,
     /// which keep the always-active behavior.
     pub fn with_assisted_sync(mut self, runtime: Arc<crate::assisted_sync::AssistRuntime>) -> Self {
         self.assisted_sync = Some(runtime);
@@ -1856,7 +1851,7 @@ impl SyncDriver {
     /// orphan-stashes (parent unknown) and the head pins — the deep-bulk-sync
     /// wedge. With one shared tree, every push goes into the same tree under
     /// the fleet apply lock, so a promoted leader's next block always links
-    /// and executes. Omitted by tests / the SR runtime / single-peer setups,
+    /// and executes. Omitted by tests and single-peer setups,
     /// which keep their own tree.
     pub fn with_shared_khaos(mut self, khaos: Arc<tron_consensus::KhaosDb>) -> Self {
         self.khaos = khaos;
@@ -6291,7 +6286,6 @@ impl SyncDriver {
             if generation != self.assist_generation {
                 self.assist_generation = generation;
                 self.ready_orphans.clear();
-                self.khaos_started = false;
             }
         }
         let outcome = self.accept_block_inner(block, prev_id);
@@ -6496,21 +6490,13 @@ impl SyncDriver {
             }
         }
 
-        // Seed KhaosDb on the first block of the session. We can't do
-        // this in `new()` because `state` may not have a head yet.
-        if !self.khaos_started {
-            // Depth of the recent-ancestor window seeded into KhaosDb on
-            // start. Bounded by khaos capacity (1024) and far deeper than
-            // any DPoS-final fork.
-            const SEED_WINDOW: i64 = 256;
-            if self.khaos.head().is_some() {
-                // Shared fork tree already seeded by another driver in the
-                // fleet. `KhaosDb::start` OVERWRITES the head, so re-seeding a
-                // populated shared tree would corrupt it — adopt the existing
-                // tree instead. (Under the fleet apply lock exactly one driver
-                // reaches the seed branch below; the rest land here.)
-                self.khaos_started = true;
-            } else if let Some(head_id) = self.resume_head() {
+        // Seed KhaosDb whenever the tree is empty: on the first block of the
+        // session (not in `new()`, `state` may have no head yet), and again if
+        // its only root was removed because that block failed. `KhaosDb::start`
+        // OVERWRITES the head, so a tree another driver of the fleet or the
+        // producer has filled is adopted as it is.
+        if self.khaos.head().is_none() {
+            if let Some(head_id) = self.resume_head() {
                 // Resume from disk: seed KhaosDb with a WINDOW of recent
                 // ancestors (oldest-first), not just the head. A shallow
                 // tip-fork — a competing block at or just below our head —
@@ -6525,21 +6511,11 @@ impl SyncDriver {
                 let head_num = self.head_number();
                 let mut seeded = false;
                 if let Some(bi) = &self.state.block_index {
-                    let block_index = BlockIndexStore::new(bi.clone());
-                    let lowest = block_index.lowest().ok().flatten().unwrap_or(head_num);
-                    let start = head_num.saturating_sub(SEED_WINDOW).max(lowest);
-                    let mut chain: Vec<Block> = Vec::new();
-                    for n in start..=head_num {
-                        let Ok(id) = block_index.get(n) else {
-                            chain.clear();
-                            break;
-                        };
-                        let Ok(b) = block_store.get(&id) else {
-                            chain.clear();
-                            break;
-                        };
-                        chain.push(b);
-                    }
+                    let chain = stored_ancestry(bi, &self.blocks_backend, head_num, &head_id)
+                        .unwrap_or_else(|e| {
+                            warn!(head_num, "recent chain not loaded into the fork tree, the head alone: {e}");
+                            Vec::new()
+                        });
                     if let Some((first, rest)) = chain.split_first() {
                         if self.khaos.start(first.clone()).is_ok() {
                             for b in rest {
@@ -6550,13 +6526,27 @@ impl SyncDriver {
                     }
                 }
                 // Fallback to head-only seeding if the window load failed
-                // (index gap, or no usable block_index).
+                // (index gap or inconsistency, or no usable block_index).
                 if !seeded {
                     if let Ok(head_block) = block_store.get(&head_id) {
-                        let _ = self.khaos.start(head_block);
+                        if block_id_from_block(&head_block).is_ok_and(|id| id == head_id) {
+                            let _ = self.khaos.start(head_block);
+                        }
                     }
                 }
-                self.khaos_started = true;
+                // An empty tree takes any block as its root. With the head
+                // unreadable only its own child may become one; a spoofed head
+                // (tip-test, follow-tip) has no blocks behind it by design.
+                if self.khaos.head().is_none()
+                    && !self.config.tip_test
+                    && !self.config.follow_tip
+                    && !(self.block_extends_executed_head(block) && id.num() as i64 == head_num + 1)
+                {
+                    self.stats.blocks_rejected_validation += 1;
+                    return AcceptOutcome::RejectedValidation(
+                        "unlinked block (the executed head is not readable)".into(),
+                    );
+                }
             }
             // Fall through even if seeding failed (no head yet on a
             // fresh node) — `khaos.push` handles the empty-DB case.
@@ -6615,24 +6605,10 @@ impl SyncDriver {
                 outcome.into_head()
             }
             Err(tron_consensus::KhaosPushError::Unlinked) => {
-                if !self.khaos_started {
-                    // No head yet — first-block push is allowed even
-                    // with a stranger parent (genesis-like). Re-push
-                    // is unsafe here (would loop); start the head
-                    // manually and proceed.
-                    if self.khaos.start(block.clone()).is_ok() {
-                        self.khaos_started = true;
-                    }
-                    self.khaos.head().unwrap_or_else(|| {
-                        // Defensive: should be unreachable.
-                        panic!("khaos.start succeeded but head still None")
-                    })
-                } else {
-                    self.stats.blocks_rejected_validation += 1;
-                    return AcceptOutcome::RejectedValidation(
-                        "unlinked block (parent not in fork tree)".into(),
-                    );
-                }
+                self.stats.blocks_rejected_validation += 1;
+                return AcceptOutcome::RejectedValidation(
+                    "unlinked block (parent not in fork tree)".into(),
+                );
             }
             Err(tron_consensus::KhaosPushError::BadNumber { parent_num, block_num }) => {
                 return AcceptOutcome::RejectedValidation(format!(
@@ -6643,9 +6619,6 @@ impl SyncDriver {
                 return AcceptOutcome::RejectedValidation("malformed block header".into());
             }
         };
-        if !self.khaos_started {
-            self.khaos_started = true;
-        }
 
         // Persist the block bytes BEFORE executing so even a partial
         // executor failure leaves them recoverable for the RPC layer and
@@ -8420,6 +8393,49 @@ fn process_tx_inventory_advertise(
             fetch_queue.push_back(h);
         }
     }
+}
+
+/// Depth of the recent-ancestor window seeded into KhaosDb on start. Bounded
+/// by khaos capacity (1024) and far deeper than any DPoS-final fork.
+const SEED_WINDOW: i64 = 256;
+
+/// The stored main chain's last blocks, oldest first, for an empty fork tree.
+/// Whole or not at all: every block is the one its index row names, stands on
+/// the one before it, and the last is the executed head itself — never another
+/// block of that height, and never an empty window.
+pub(crate) fn stored_ancestry(
+    index: &Arc<dyn KvBackend>,
+    blocks: &Arc<dyn KvBackend>,
+    head_num: i64,
+    head_id: &BlockId,
+) -> Result<Vec<Block>, String> {
+    let index = BlockIndexStore::new(index.clone());
+    let blocks = BlockStore::new(blocks.clone());
+    let lowest = index.lowest().map_err(|e| e.to_string())?.unwrap_or(head_num);
+    let mut chain = Vec::new();
+    let mut previous: Option<BlockId> = None;
+    for number in head_num.saturating_sub(SEED_WINDOW).max(lowest)..=head_num {
+        let id = index.get(number).map_err(|e| e.to_string())?;
+        let block = blocks.get(&id).map_err(|e| e.to_string())?;
+        let raw = block
+            .block_header
+            .as_ref()
+            .and_then(|h| h.raw_data.as_ref())
+            .ok_or("ancestry header missing")?;
+        let actual = block_id_from_block(&block).map_err(|e| format!("ancestry identity: {e:?}"))?;
+        if actual != id
+            || raw.number != number
+            || previous.is_some_and(|p| raw.parent_hash.as_slice() != p.as_bytes())
+        {
+            return Err(format!("the stored chain is inconsistent at block {number}"));
+        }
+        previous = Some(id);
+        chain.push(block);
+    }
+    if previous.as_ref() != Some(head_id) {
+        return Err(format!("the stored chain does not end at the executed head {head_num}"));
+    }
+    Ok(chain)
 }
 
 /// Core of [`SyncDriver::serve_sync_block_chain`], factored out so the inbound

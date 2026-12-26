@@ -482,3 +482,108 @@ async fn state_root_is_embedded_when_flag_is_on_and_validates_on_re_execute() {
         "re-apply with state-root verification must succeed (root agreed with our dry-run)",
     );
 }
+
+/// A head whose slot has passed, on the wall's clock, every slot this witness's.
+fn a_slot_is_ours(state: &StateBackends, witness_schedule_be: &Arc<dyn KvBackend>) -> DynamicPropertiesStore {
+    seed_active_witnesses(witness_schedule_be, &[Address::from_raw(ALICE_ADDR)]);
+    let dp = DynamicPropertiesStore::new(state.dyn_props.clone());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    dp.save_latest_block_header_timestamp(now - 10_000);
+    dp.save_genesis_block_timestamp(now - 1_000_000_000);
+    dp
+}
+
+/// The producer and the peer drivers write one ledger: while a driver holds the
+/// apply lock nothing is made, and what is made then stands on the head it left.
+#[test]
+fn nothing_is_produced_while_a_driver_applies_a_block() {
+    let (state, blocks_be, witness_schedule_be) = fresh_state();
+    let khaos = Arc::new(tron_consensus::KhaosDb::new());
+    seed_witness_row(&state, ALICE_ADDR);
+    seed_head(&state, &blocks_be, &khaos);
+    let dp = a_slot_is_ours(&state, &witness_schedule_be);
+    let leadership = Arc::new(tron_node::sync::SyncLeadership::new());
+    let runtime = build_runtime(&state, blocks_be, witness_schedule_be, khaos.clone(), mem()).with_shared_chain(leadership.clone());
+    std::thread::scope(|scope| {
+        let applying = leadership.lock_apply();
+        let (made, notice) = std::sync::mpsc::channel();
+        scope.spawn(move || made.send(runtime.try_produce_for_test(i64::MIN)).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !leadership.appliers_waiting() {
+            match notice.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("the producer's thread died"),
+                Ok(_) => panic!("produced past the driver's lock"),
+            }
+            assert!(std::time::Instant::now() < deadline, "the producer never came to the lock");
+            std::thread::yield_now();
+        }
+        assert_eq!(dp.latest_block_header_number(), Some(1), "nothing moved under the lock");
+        drop(applying);
+        let made = notice.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap().expect("a block");
+        assert_eq!((made.block_num, dp.latest_block_header_number()), (2, Some(2)));
+        assert_eq!(khaos.head().unwrap().id, made.block_id, "in the drivers' own tree");
+    });
+}
+
+/// After a restart the shared tree is empty and the producer may be the first
+/// to need it: it is filled from the stored chain, whole or not at all, and a
+/// block is never made on a parent the tree does not hold.
+#[test]
+fn the_shared_tree_is_filled_from_the_stored_chain_before_a_block_is_made() {
+    let (state, blocks_be, witness_schedule_be) = fresh_state();
+    seed_witness_row(&state, ALICE_ADDR);
+    seed_head(&state, &blocks_be, &tron_consensus::KhaosDb::new());
+    let dp = a_slot_is_ours(&state, &witness_schedule_be);
+    let shared = Arc::new(tron_consensus::KhaosDb::new());
+    let leadership = Arc::new(tron_node::sync::SyncLeadership::new());
+    let runtime = build_runtime(&state, blocks_be.clone(), witness_schedule_be, shared.clone(), mem()).with_shared_chain(leadership);
+    let head = tron_types::BlockId::from_raw(dp.latest_block_header_hash().unwrap().unwrap());
+    let stored = BlockStore::new(blocks_be.clone()).get(&head).unwrap();
+    blocks_be.delete(head.as_bytes()).unwrap();
+    assert!(runtime.try_produce_for_test(i64::MIN).is_err());
+    assert!(shared.head().is_none() && dp.latest_block_header_number() == Some(1), "nothing of a chain that does not read");
+    BlockStore::new(blocks_be).put(&head, &stored).unwrap();
+    let made = runtime.try_produce_for_test(i64::MIN).unwrap().expect("a block");
+    assert!(shared.contains(&head), "the parent is in the tree");
+    assert_eq!(shared.head().unwrap().id, made.block_id);
+}
+
+/// Two valid blocks of one height: an index row naming the one that was not
+/// executed never roots the shared tree at it. The row put right, the same
+/// runtime goes on.
+#[test]
+fn the_shared_tree_is_never_rooted_at_another_block_of_the_heads_height() {
+    let (state, blocks_be, witness_schedule_be) = fresh_state();
+    seed_witness_row(&state, ALICE_ADDR);
+    seed_head(&state, &blocks_be, &tron_consensus::KhaosDb::new());
+    let dp = a_slot_is_ours(&state, &witness_schedule_be);
+    let head = tron_types::BlockId::from_raw(dp.latest_block_header_hash().unwrap().unwrap());
+    let blocks = BlockStore::new(blocks_be.clone());
+    let index = BlockIndexStore::new(state.block_index.clone().unwrap());
+    let mut other = blocks.get(&head).unwrap();
+    other.block_header.as_mut().unwrap().raw_data.as_mut().unwrap().timestamp += 1;
+    tron_types::sign_block(&mut other, &ALICE_PRIV).unwrap();
+    let other_id = tron_types::block_id_from_block(&other).unwrap();
+    blocks.put(&other_id, &other).unwrap();
+    index.put(&other_id).unwrap();
+    let shared = Arc::new(tron_consensus::KhaosDb::new());
+    let runtime = build_runtime(&state, blocks_be, witness_schedule_be, shared.clone(), mem())
+        .with_shared_chain(Arc::new(tron_node::sync::SyncLeadership::new()));
+    assert!(runtime.try_produce_for_test(i64::MIN).is_err());
+    assert!(shared.head().is_none() && !shared.contains(&other_id), "the tree is untouched");
+    assert_eq!(dp.latest_block_header_number(), Some(1));
+    // No row at or below the head: an empty window is refused as well.
+    let rows = state.block_index.as_ref().unwrap();
+    let mut above = *other_id.as_bytes();
+    above[..8].copy_from_slice(&9u64.to_be_bytes());
+    for (key, _) in rows.scan_all().unwrap() { rows.delete(&key).unwrap(); }
+    index.put(&tron_types::BlockId::from_raw(above)).unwrap();
+    assert!(runtime.try_produce_for_test(i64::MIN).is_err());
+    assert!(shared.head().is_none());
+    for (key, _) in rows.scan_all().unwrap() { rows.delete(&key).unwrap(); }
+    index.put(&head).unwrap();
+    let made = runtime.try_produce_for_test(i64::MIN).unwrap().expect("a block");
+    assert!(shared.contains(&head) && !shared.contains(&other_id));
+    assert_eq!(shared.head().unwrap().id, made.block_id);
+}

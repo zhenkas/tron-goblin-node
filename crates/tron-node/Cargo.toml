@@ -11,7 +11,7 @@ description = "Full-node daemon: opens RocksDB stores, runs the JSON-RPC server,
 block-memory-bench = ["tron-executor/bench-profile"]
 block-tides-bench = ["block-memory-bench", "dep:tidesdb", "dep:rocksdb"]
 devnet-fast = ["tron-tvm/devnet-fast", "tron-actuator/devnet-fast"]
-private-network = ["tron-tvm/private-network"]
+private-network = ["tron-tvm/private-network", "tron-rpc/private-network"]
 
 [dependencies]
 critical-notify = { path = "../critical-notify" }

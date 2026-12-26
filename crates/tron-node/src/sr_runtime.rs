@@ -247,8 +247,9 @@ pub struct SrRuntime {
     identity: SrIdentity,
     #[cfg(feature = "private-network")]
     private_identities: Vec<SrIdentity>,
-    #[cfg(feature = "private-network")]
-    private_leadership: Option<Arc<crate::sync::SyncLeadership>>,
+    /// The peer drivers' writer fence, where this producer runs beside them:
+    /// its fork tree is then theirs too ([`SrRuntime::with_shared_chain`]).
+    leadership: Option<Arc<crate::sync::SyncLeadership>>,
     /// Outbound channel — per-peer drivers subscribe and forward.
     produced_tx: broadcast::Sender<ProducedBlockNotice>,
     max_txs_per_block: usize,
@@ -288,12 +289,12 @@ impl SrRuntime {
         self.private_identities = identities;
         self
     }
-    #[cfg(feature = "private-network")]
-    pub(crate) fn with_private_apply_lock(
-        mut self,
-        leadership: Arc<crate::sync::SyncLeadership>,
-    ) -> Self {
-        self.private_leadership = Some(leadership);
+    /// This producer and the peer drivers write one ledger: a block is selected,
+    /// made and applied under their apply lock, and the fork tree given to
+    /// [`SrRuntime::new`] is the one they share. A producer without it is alone
+    /// with its stores (tests).
+    pub fn with_shared_chain(mut self, leadership: Arc<crate::sync::SyncLeadership>) -> Self {
+        self.leadership = Some(leadership);
         self
     }
 
@@ -328,8 +329,7 @@ impl SrRuntime {
             identity,
             #[cfg(feature = "private-network")]
             private_identities: Vec::new(),
-            #[cfg(feature = "private-network")]
-            private_leadership: None,
+            leadership: None,
             produced_tx,
             max_txs_per_block,
             metrics: None,
@@ -527,13 +527,10 @@ impl SrRuntime {
         now_ms: i64,
         started: std::time::Instant,
     ) -> Result<Option<ProducedBlockNotice>, SrRuntimeError> {
-        // Private production and ordinary peer drivers mutate one ledger.
-        // Share their writer fence across head selection, Khaos update,
-        // execution, finality and the committed index hook.
-        #[cfg(feature = "private-network")]
-        let private_leadership = self.private_leadership.clone();
-        #[cfg(feature = "private-network")]
-        let _private_apply_guard = private_leadership.as_ref().map(|l| l.lock_apply());
+        // Production and the peer drivers mutate one ledger. Share their
+        // writer fence across head selection, Khaos update, execution,
+        // finality and the committed index hook.
+        let _apply = self.leadership.as_ref().map(|l| l.lock_apply());
 
         // Witness HA: only the backup-group MASTER may produce (java
         // checks BackupManager status before every attempt).
@@ -560,41 +557,22 @@ impl SrRuntime {
             return Ok(None);
         };
         let genesis_time = dp.genesis_block_timestamp().unwrap_or(0);
-        #[cfg(feature = "private-network")]
-        if !self.private_identities.is_empty() && self.khaos.head().is_none() {
+        if self.leadership.is_some() && self.khaos.head().is_none() {
             // On restart the producer can run before any peer driver seeds the
             // shared tree. Load the same bounded canonical ancestry window,
             // rather than starting an isolated tree at the next new block.
             let backend = self.state.block_index.as_ref()
-                .ok_or_else(|| SrRuntimeError::Storage("private producer block index missing".into()))?;
-            let index = BlockIndexStore::new(backend.clone());
-            let blocks = BlockStore::new(self.blocks_backend.clone());
-            let lowest = index.lowest()?.unwrap_or(head_num);
-            let start = head_num.saturating_sub(256).max(lowest);
-            let mut chain = Vec::new();
-            let mut previous = None;
-            for number in start..=head_num {
-                let id = index.get(number)?;
-                let block = blocks.get(&id)?;
-                let raw = block.block_header.as_ref().and_then(|h| h.raw_data.as_ref())
-                    .ok_or_else(|| SrRuntimeError::Storage("private ancestry header missing".into()))?;
-                let actual = tron_types::block_id_from_block(&block)
-                    .map_err(|e| SrRuntimeError::Storage(format!("private ancestry identity: {e:?}")))?;
-                if actual != id || raw.number != number
-                    || previous.is_some_and(|p: tron_types::BlockId| raw.parent_hash.as_slice() != p.as_bytes()) {
-                    return Err(SrRuntimeError::Storage("private canonical ancestry is inconsistent".into()));
-                }
-                previous = Some(id);
-                chain.push(block);
-            }
-            // A read/hash/link error above leaves the shared tree untouched,
-            // so the next attempt can retry the complete canonical window.
+                .ok_or_else(|| SrRuntimeError::Storage("producer block index missing".into()))?;
+            let chain = crate::sync::stored_ancestry(backend, &self.blocks_backend, head_num, &head_id)
+                .map_err(SrRuntimeError::Storage)?;
+            // An error above leaves the shared tree untouched, so the next
+            // attempt can retry the complete canonical window.
             if let Some((first, rest)) = chain.split_first() {
                 self.khaos.start(first.clone())
-                    .map_err(|e| SrRuntimeError::Storage(format!("seed private fork tree: {e:?}")))?;
+                    .map_err(|e| SrRuntimeError::Storage(format!("seed fork tree: {e:?}")))?;
                 for block in rest {
                     self.khaos.push(block.clone())
-                        .map_err(|e| SrRuntimeError::Storage(format!("seed private ancestry: {e:?}")))?;
+                        .map_err(|e| SrRuntimeError::Storage(format!("seed ancestry: {e:?}")))?;
                 }
             }
         }
@@ -721,8 +699,8 @@ impl SrRuntime {
         )
         .map_err(|e| SrRuntimeError::Produce(format!("selection: {e}")))?;
         // The parent the trial was made on is still the head: the fence
-        // above covers private production; elsewhere a peer's block applied
-        // meanwhile makes this attempt void, the pool untouched.
+        // above holds the drivers off; whatever else moved it makes this
+        // attempt void, the pool untouched.
         let head_now = dp
             .latest_block_header_hash()
             .map_err(|e| SrRuntimeError::Storage(format!("read head hash: {e}")))?;
@@ -768,10 +746,9 @@ impl SrRuntime {
             // we're producing without any peers, start it manually.
             match e {
                 tron_consensus::KhaosPushError::Unlinked => {
-                    #[cfg(feature = "private-network")]
-                    if !self.private_identities.is_empty() {
+                    if self.leadership.is_some() {
                         return Err(SrRuntimeError::Storage(
-                            "private fork tree is missing the executed parent; refusing unlinked production".into()));
+                            "the shared fork tree is missing the executed parent; refusing unlinked production".into()));
                     }
                     // Try to seed.
                     if self.khaos.head().is_none() {

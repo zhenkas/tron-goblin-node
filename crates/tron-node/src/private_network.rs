@@ -872,7 +872,7 @@ mod tests {
                 100,
             )
             .with_private_identities(keys)
-            .with_private_apply_lock(leadership.clone())
+            .with_shared_chain(leadership.clone())
         };
         let runtime = make(identities(),shared_khaos.clone());
         let active =

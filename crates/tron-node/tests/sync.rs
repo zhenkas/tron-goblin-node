@@ -1518,3 +1518,111 @@ fn concurrent_reorg_takeover_is_single_applier_exactly_once() {
         assert_eq!(applied, 2, "iter {iter}: fork applied exactly once across the fleet");
     }
 }
+
+/// A store that refuses to write while told to.
+struct RefusingStore(Arc<dyn KvBackend>, std::sync::atomic::AtomicBool);
+
+impl KvBackend for RefusingStore {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, tron_chainbase::KvError> {
+        self.0.get(key)
+    }
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), tron_chainbase::KvError> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(tron_chainbase::KvError::Backend("refused".into()));
+        }
+        self.0.put(key, value)
+    }
+    fn delete(&self, key: &[u8]) -> Result<(), tron_chainbase::KvError> {
+        self.0.delete(key)
+    }
+}
+
+/// A chain whose executed head is 2a, its block unreadable, while the index
+/// names the valid 2b of the same height; a new driver with an empty tree.
+struct UnreadableHead {
+    store: Arc<RefusingStore>,
+    shared: Arc<tron_consensus::KhaosDb>,
+    driver: SyncDriver,
+    b2a: Block,
+    id2a: tron_types::BlockId,
+    id2b: tron_types::BlockId,
+}
+
+impl UnreadableHead {
+    fn new() -> Self {
+        let (state, blocks_be) = fresh_state();
+        seed_alice(&state);
+        let store = Arc::new(RefusingStore(blocks_be, false.into()));
+        let mut before = make_driver(state.clone(), store.clone());
+        let b1 = build_block(1, [0u8; 32]);
+        let id1 = block_id_from_block(&b1).unwrap();
+        let b2a = build_block(2, *id1.as_bytes());
+        let id2a = block_id_from_block(&b2a).unwrap();
+        let b2b = build_sibling(2, *id1.as_bytes(), 17);
+        let id2b = block_id_from_block(&b2b).unwrap();
+        before.accept_block(&b1, None);
+        assert!(matches!(before.accept_block(&b2a, Some(id1)), AcceptOutcome::Accepted(_)));
+        BlockStore::new(store.clone()).put(&id2b, &b2b).unwrap();
+        BlockIndexStore::new(state.block_index.clone().unwrap()).put(&id2b).unwrap();
+        store.delete(id2a.as_bytes()).unwrap();
+        let shared = Arc::new(tron_consensus::KhaosDb::new());
+        let driver = make_driver(state, store.clone()).with_shared_khaos(shared.clone());
+        Self { store, shared, driver, b2a, id2a, id2b }
+    }
+
+    /// The child of the other block of the head's height is not let in.
+    fn refuses_the_other_branch(&mut self) {
+        let b3b = build_sibling(3, *self.id2b.as_bytes(), 17);
+        self.refuses(&b3b);
+    }
+
+    fn refuses(&mut self, block: &Block) {
+        let outcome = self.driver.accept_block(block, None);
+        assert!(matches!(outcome, AcceptOutcome::RejectedValidation(_)), "{outcome:?}");
+        assert!(self.shared.head().is_none(), "nothing took the head's place");
+        assert_eq!(self.driver.resume_head(), Some(self.id2a));
+    }
+
+    /// The head's block back, the index still naming the other: the same
+    /// driver goes on from the executed head.
+    fn goes_on_once_the_head_is_readable(mut self) {
+        BlockStore::new(self.store.clone()).put(&self.id2a, &self.b2a).unwrap();
+        let b3a = build_block(3, *self.id2a.as_bytes());
+        assert!(matches!(self.driver.accept_block(&b3a, Some(self.id2a)), AcceptOutcome::Accepted(_)));
+        assert!(self.shared.contains(&self.id2a) && !self.shared.contains(&self.id2b));
+        assert_eq!(self.shared.head().unwrap().id, block_id_from_block(&b3a).unwrap());
+    }
+}
+
+/// A driver that is the first to fill the shared tree roots it at the executed
+/// head only: not at another block of that height the index names, and, the
+/// head's block unreadable, not at whatever a peer sends.
+#[test]
+fn the_shared_tree_is_filled_by_a_driver_at_the_executed_head_only() {
+    let mut chain = UnreadableHead::new();
+    chain.refuses_the_other_branch();
+    chain.goes_on_once_the_head_is_readable();
+}
+
+/// The head's own child may root the tree; when it fails to be stored and is
+/// removed, the tree is empty again and guarded as it was at the start.
+#[test]
+fn a_tree_emptied_by_a_failed_root_is_guarded_again() {
+    let mut chain = UnreadableHead::new();
+    chain.store.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let child = build_block(3, *chain.id2a.as_bytes());
+    assert!(matches!(chain.driver.accept_block(&child, None), AcceptOutcome::RejectedExecution(_)));
+    assert!(chain.shared.head().is_none(), "the failed root is out");
+    chain.store.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    chain.refuses_the_other_branch();
+    chain.goes_on_once_the_head_is_readable();
+}
+
+/// A child by its parent's hash alone is not enough: its height is the next one.
+#[test]
+fn an_empty_tree_is_not_rooted_at_a_child_of_a_wrong_height() {
+    let mut chain = UnreadableHead::new();
+    let far = build_block(7, *chain.id2a.as_bytes());
+    chain.refuses(&far);
+    chain.goes_on_once_the_head_is_readable();
+}

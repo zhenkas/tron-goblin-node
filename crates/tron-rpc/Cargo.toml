@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Ethereum-compatible JSON-RPC server backed by the tron-chainbase state."
 
+[features]
+# Tells what only a private-network build goes by.
+private-network = ["tron-tvm/private-network"]
+
 [dependencies]
 tron-crypto = { path = "../tron-crypto" }
 tron-proto = { path = "../tron-proto" }

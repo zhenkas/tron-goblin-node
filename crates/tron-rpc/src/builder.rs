@@ -41,10 +41,10 @@ pub const DEFAULT_EXPIRATION_MS: i64 = 60 * 1_000;
 ///     block number
 ///   * `raw_data.ref_block_hash` = bytes `[8..16]` of the latest
 ///     block id
-///   * `raw_data.timestamp` = current wall-clock ms (or
-///     `latest_block_header_timestamp` if the wall clock isn't trusted —
-///     we use wall-clock here, matching java-tron's `Wallet.fillTransaction`)
-///   * `raw_data.expiration` = `timestamp + DEFAULT_EXPIRATION_MS`
+///   * `raw_data.timestamp` = current wall-clock ms
+///   * `raw_data.expiration` = the head block's time + `DEFAULT_EXPIRATION_MS`
+///     (java-tron's `Wallet.setTransaction`): the chain judges it by its own
+///     time, whatever the host's clock says. Without a head, by the wall clock.
 ///   * `raw_data.fee_limit` = `fee_limit` (passed through; 0 for non-VM)
 ///
 /// Leaves `signature: []` empty. The client signs after fetching this.
@@ -77,7 +77,7 @@ pub fn build_unsigned_tx(
         ref_block_bytes: ref_bytes,
         ref_block_hash: ref_hash,
         ref_block_num: 0, // Deprecated; TronWeb signs only the TAPOS bytes/hash.
-        expiration: now_ms + DEFAULT_EXPIRATION_MS,
+        expiration: state.dyn_props.latest_block_header_timestamp().unwrap_or(now_ms) + DEFAULT_EXPIRATION_MS,
         timestamp: now_ms,
         fee_limit,
         ..Default::default()
@@ -222,6 +222,13 @@ mod tests {
         assert_eq!(raw.ref_block_hash.len(), 8);
         assert!(raw.expiration >= raw.timestamp);
         assert_eq!(raw.expiration - raw.timestamp, DEFAULT_EXPIRATION_MS);
+        // With a head its time decides, however far the host's clock is from it.
+        let head_ms = 1_700_000_000_000;
+        state.dyn_props.save_latest_block_header_timestamp(head_ms);
+        let tx = build_unsigned_tx(&state, wrap_contract(ContractType::TransferContract, &tc, 0), 0).expect("build");
+        let raw = tx.raw_data.as_ref().unwrap();
+        assert_eq!(raw.expiration, head_ms + DEFAULT_EXPIRATION_MS);
+        assert!(raw.timestamp > raw.expiration, "the stamp stays the host's");
     }
 
     #[test]

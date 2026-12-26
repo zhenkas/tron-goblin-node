@@ -434,7 +434,7 @@ impl ZenTransactionBuilder {
         // default).
         if self.timeout_seconds > 0 {
             if let Some(raw) = tx.raw_data.as_mut() {
-                raw.expiration = raw.timestamp + self.timeout_seconds * 1_000;
+                raw.expiration += self.timeout_seconds * 1_000 - tron_rpc::builder::DEFAULT_EXPIRATION_MS;
             }
         }
 

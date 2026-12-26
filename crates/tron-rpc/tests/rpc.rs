@@ -501,6 +501,29 @@ async fn get_chain_parameters_returns_seeded_entries() {
     );
 }
 
+/// The time a private chain really keeps unstaked TRX is told by the build that
+/// goes by it, after java's rows; any other build answers as java does.
+#[tokio::test]
+async fn chain_parameters_name_the_private_unfreeze_time_only_where_it_is_in_force() {
+    let (addr, _accts, _blocks, _idx, _txs, dp) = spawn_server().await;
+    dp.put_long(b"UNFREEZE_DELAY_DAYS", 14);
+    dp.put_long(b"PRIVATE_UNFREEZE_DELAY_MS", 300_000);
+    let ask = || call(addr, json!({"jsonrpc":"2.0","method":"getChainParameters","id":1}));
+    let resp = ask().await;
+    let params = resp["result"]["chainParameter"].as_array().unwrap();
+    let java = if cfg!(feature = "private-network") {
+        assert_eq!(params[81], json!({"key":"getPrivateUnfreezeDelayMs","value":300_000}));
+        &params[..81]
+    } else {
+        &params[..]
+    };
+    assert_eq!((java.len(), params.len() - java.len()), (81, usize::from(cfg!(feature = "private-network"))));
+    assert!(java.contains(&json!({"key":"getUnfreezeDelayDays","value":14})));
+    // A time out of bounds is not gone by, and not told.
+    dp.put_long(b"PRIVATE_UNFREEZE_DELAY_MS", 1);
+    assert_eq!(ask().await["result"]["chainParameter"].as_array().unwrap().len(), 81);
+}
+
 #[tokio::test]
 async fn list_witnesses_returns_empty_when_unconfigured() {
     let (addr, ..) = spawn_server().await;

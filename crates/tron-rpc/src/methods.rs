@@ -1297,7 +1297,7 @@ pub fn get_chain_parameters(_p: &Value, s: &RpcState) -> Result<Value, RpcError>
         ("getAllowOptimizeTvmStorage", b"ALLOW_OPTIMIZE_TVM_STORAGE", 0),
         ("getAllowOptimizeTvmStorageKey", b"ALLOW_OPTIMIZE_TVM_STORAGE_KEY", 0),
     ];
-    let entries: Vec<Value> = PARAMS
+    let mut entries: Vec<Value> = PARAMS
         .iter()
         .map(|(name, key, default)| {
             let mut v = s.dyn_props.get_long(key).unwrap_or(*default);
@@ -1313,6 +1313,14 @@ pub fn get_chain_parameters(_p: &Value, s: &RpcState) -> Result<Value, RpcError>
             }
         })
         .collect();
+    // A private chain may keep unstaked TRX for a time of its own, which
+    // `getUnfreezeDelayDays` does not say. Named only where this build goes by
+    // it, so a public network's answer stays java's.
+    if let Some(own) = s.dyn_props.get_long(b"PRIVATE_UNFREEZE_DELAY_MS")
+        .filter(|own| cfg!(feature = "private-network") && tron_tvm::unfreeze_delay_ms(&s.dyn_props) == *own)
+    {
+        entries.push(json!({ "key": "getPrivateUnfreezeDelayMs", "value": own }));
+    }
     Ok(json!({ "chainParameter": entries }))
 }
 
