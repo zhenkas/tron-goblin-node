@@ -179,6 +179,44 @@ async fn get(app: axum::Router, path: &str) -> Value {
     serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+/// java's `getblock`: a header without `transactions` unless `detail` is
+/// true, by number, by hash or the head; over solidified blocks the same.
+#[tokio::test]
+async fn getblock_tells_transactions_only_with_detail_and_solid_blocks_only() {
+    let (state, _) = fixture();
+    let app = tron_rpc::http_rest::router(state);
+    let (latest, solid) = ("/wallet/getblock", "/walletsolidity/getblock");
+    let ask = |path: &'static str, body: Value| call(app.clone(), path, body);
+    for (path, by_num, head) in [
+        (latest, "/wallet/getblockbynum", 12),
+        (solid, "/walletsolidity/getblockbynum", 11),
+    ] {
+        let whole = ask(by_num, json!({"num": head})).await;
+        let count = whole["transactions"].as_array().unwrap().len();
+        assert!(count > 0, "the fixture's block {head} holds transactions");
+        let mut header = whole.clone();
+        header.as_object_mut().unwrap().remove("transactions");
+        for body in [
+            json!({}),
+            json!({"detail": false}),
+            json!({"id_or_num": head.to_string()}),
+            json!({"id_or_num": whole["blockID"], "detail": false}),
+        ] {
+            assert_eq!(ask(path, body.clone()).await, header, "{path} {body}");
+        }
+        assert_eq!(ask(path, json!({"detail": true})).await, whole);
+    }
+    let above = ask(latest, json!({})).await;
+    for body in [
+        json!({"id_or_num": "12"}),
+        json!({"id_or_num": above["blockID"]}),
+        json!({"id_or_num": "13"}),
+        json!({"id_or_num": "ff".repeat(32)}),
+    ] {
+        assert_eq!(ask(solid, body.clone()).await, json!({}), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn confirmed_block_routes_never_return_unconfirmed_head_or_height() {
     let (state, _) = fixture();

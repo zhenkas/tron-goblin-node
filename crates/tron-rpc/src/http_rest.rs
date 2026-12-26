@@ -163,6 +163,7 @@ pub fn router_with_limits(
         // ---- /walletsolidity (confirmed state, never latest aliases) ----
         .route("/walletsolidity/getnowblock", get(get_now_block_solidity).post(get_now_block_solidity))
         .route("/walletsolidity/getblockbynum", post(get_block_by_num_solidity))
+        .route("/walletsolidity/getblock", post(get_block_solidity))
         .route("/walletsolidity/getaccount", post(get_account_solidity))
         .route("/walletsolidity/getaccountresource", post(get_account_resource_solidity))
         .route("/walletsolidity/gettransactionbyid", post(get_transaction_by_id_solidity))
@@ -1364,51 +1365,91 @@ async fn get_block_by_id(
 /// unified block fetch: `id_or_num` is either a numeric string (block
 /// number) or a 32-byte block-hash hex; absent → head block. Renders the
 /// TRON HTTP block shape (`format_block_for_http`) like the other
-/// `/wallet/getblock*` routes, NOT the ETH-style JSON-RPC shape.
+/// `/wallet/getblock*` routes, NOT the ETH-style JSON-RPC shape. As in java
+/// the transactions are told only with `detail: true`.
 async fn http_get_block(
     State(state): State<RpcState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     body: Option<Json<Value>>,
-) -> impl IntoResponse {
-    let body_val = body.map(|j| j.0).unwrap_or_else(|| json!({}));
-    let visible = visible_flag(&body_val, &query);
-    let id_or_num = body_val
-        .get("id_or_num")
-        .or_else(|| body_val.get("idOrNum"))
-        .cloned();
-    let resolved = crate::blocking::run_blocking(move || {
-        let id = match id_or_num.as_ref() {
+) -> (StatusCode, Json<Value>) {
+    answer_get_block(&state, &query, body, false)
+}
+
+/// `POST /walletsolidity/getblock` — the same over solidified blocks only:
+/// absent → the solidified head, a block above it or off the chain → `{}`.
+async fn get_block_solidity(
+    State(state): State<RpcState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> (StatusCode, Json<Value>) {
+    answer_get_block(&state, &query, body, true)
+}
+
+fn answer_get_block(
+    state: &RpcState,
+    query: &std::collections::HashMap<String, String>,
+    body: Option<Json<Value>>,
+    solid: bool,
+) -> (StatusCode, Json<Value>) {
+    let body = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let visible = visible_flag(&body, query);
+    let detail = body.get("detail").and_then(Value::as_bool).unwrap_or(false);
+    let id_or_num = body.get("id_or_num").or_else(|| body.get("idOrNum"));
+    let find = || {
+        let id = match id_or_num {
             // Numeric (string or JSON number) → block number.
             Some(Value::Number(n)) => state.block_index.get(n.as_i64()?).ok()?,
             Some(Value::String(s)) if s.parse::<i64>().is_ok() => {
-                state.block_index.get(s.parse::<i64>().unwrap()).ok()?
+                state.block_index.get(s.parse::<i64>().ok()?).ok()?
             }
             // 32-byte hex → block hash.
             Some(Value::String(s)) => {
-                let s = s.strip_prefix("0x").unwrap_or(s);
-                let bytes = hex::decode(s).ok()?;
-                if bytes.len() != 32 {
-                    return None;
-                }
-                let mut raw = [0u8; 32];
-                raw.copy_from_slice(&bytes);
-                tron_types::BlockId::from_raw(raw)
+                let bytes = hex::decode(s.strip_prefix("0x").unwrap_or(s)).ok()?;
+                tron_types::BlockId::from_raw(bytes.try_into().ok()?)
             }
             // Absent → head block.
+            _ if solid => state.block_index.get(methods::solidified_head(state)).ok()?,
             _ => {
                 let head = state.dyn_props.latest_block_header_number().unwrap_or(0);
                 state.block_index.get(head).ok()?
             }
         };
         let block = state.blocks.get(&id).ok()?;
+        if solid {
+            let number = block.block_header.as_ref()?.raw_data.as_ref()?.number;
+            if number > methods::solidified_head(state) || state.block_index.get(number).ok()? != id {
+                return None;
+            }
+        }
         Some((id, block))
-    });
-    let Some((id, block)) = resolved else {
-        return api_ok(json!({}));
     };
-    let mut v = format_block_for_http(&id, &block);
-    rewrite_addresses(&mut v, visible);
-    api_ok(v)
+    let result = crate::blocking::run_blocking(|| {
+        let read = || {
+            let Some((id, mut block)) = find() else {
+                return Ok(json!({}));
+            };
+            if !detail {
+                block.transactions.clear();
+            }
+            let mut value = format_block_for_http(&id, &block);
+            if block.transactions.is_empty() {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("transactions");
+                }
+            }
+            rewrite_addresses(&mut value, visible);
+            Ok(value)
+        };
+        if solid {
+            methods::with_committed_state(state, read)
+        } else {
+            read()
+        }
+    });
+    match result {
+        Ok(v) => api_ok(v),
+        Err(e) => api_err(e),
+    }
 }
 
 /// Render a block in java-tron's HTTP shape: `{blockID, block_header:
