@@ -222,13 +222,56 @@ pub struct SyncLeadership {
     /// it, so a queued reader could wait for minutes. Appliers therefore let
     /// queued readers in first (see [`SyncLeadership::lock_apply`]).
     readers_waiting: std::sync::atomic::AtomicUsize,
+    /// Appliers currently waiting for `apply_lock` (after yielding to the
+    /// readers). Read only to tell that a writer is held off by a reader.
+    appliers_waiting: std::sync::atomic::AtomicUsize,
     /// Blocks were written by another path (a cluster partner's results)
     /// and the node has just gone back to fetching and executing on its own:
     /// what the drivers had requested and queued refers to a head that is no
     /// longer theirs. Taken once by the leading driver, which starts its
     /// sync context afresh at once instead of waiting to be found wedged.
     own_sync_resumes: std::sync::atomic::AtomicBool,
+    /// The node's at-tip block source (see [`TipState`]).
+    tip: std::sync::Mutex<TipState>,
 }
+
+/// After this many head+1 blocks in a row delivered first by the same
+/// connection that is not the leader's, that connection takes the lead.
+pub(crate) const TIP_FIRST_DELIVERIES_TO_LEAD: u32 = 3;
+/// How many recently applied tip blocks remember the peer they came from
+/// (so a head is never announced back to the peer that gave it to us).
+const TIP_SOURCES_KEPT: usize = 64;
+
+/// One node-wide record of the head+1 block being fetched on its first
+/// announcement, shared by every driver: whichever connection hears of the
+/// next block first fetches it, the rest stay quiet.
+#[derive(Debug)]
+struct TipState {
+    /// The single head+1 fetch in flight across the fleet (java
+    /// `FetchBlockService`: one at a time, budget-released). The holder key
+    /// names the connection, not just the peer.
+    slot: crate::fetch_block::FetchBlockScheduler,
+    /// `(block id, peer)` for the latest blocks applied from a peer.
+    sources: std::collections::VecDeque<([u8; 32], String)>,
+    /// The peer whose fetch applied the latest head+1 block, and how many in
+    /// a row it has delivered first.
+    first_by: Option<String>,
+    streak: u32,
+}
+
+/// A head+1 block one connection fetches on its peer's announcement.
+#[derive(Debug, Clone, Copy)]
+struct TipFetch {
+    id: [u8; 32],
+    num: i64,
+    /// When its FetchInvData went out; `None` while it waits for pacing.
+    sent: Option<Instant>,
+}
+
+/// An announced head+1 block its peer has not delivered within this many
+/// fetch timeouts (3 s at the default 200 ms), while no other connection
+/// brought it either, counts against the peer.
+const TIP_DELIVERY_DEADLINE_TIMEOUTS: u32 = 15;
 
 /// How far below the network tip a node must be for the leader to start its
 /// sync context afresh when the node goes back to its own sync. Closer than
@@ -281,8 +324,71 @@ impl SyncLeadership {
             network_tip: std::sync::atomic::AtomicI64::new(0),
             apply_lock: std::sync::Mutex::new(()),
             readers_waiting: std::sync::atomic::AtomicUsize::new(0),
+            appliers_waiting: std::sync::atomic::AtomicUsize::new(0),
             own_sync_resumes: std::sync::atomic::AtomicBool::new(false),
+            tip: std::sync::Mutex::new(TipState {
+                slot: crate::fetch_block::FetchBlockScheduler::new(Duration::from_millis(200)),
+                sources: std::collections::VecDeque::new(),
+                first_by: None,
+                streak: 0,
+            }),
         }
+    }
+
+    /// Claim the node-wide head+1 fetch for `holder` (one connection).
+    /// Only `head + 1` is eligible; a claim younger than half of
+    /// `fetch_timeout` keeps the slot (java `FetchBlockService`).
+    pub(crate) fn claim_tip(
+        &self,
+        num: i64,
+        id: [u8; 32],
+        head: i64,
+        holder: &str,
+        fetch_timeout: Duration,
+    ) -> crate::fetch_block::FetchDecision {
+        let mut g = self.tip.lock().expect("SyncLeadership tip poisoned");
+        g.slot.fetch_timeout = fetch_timeout;
+        g.slot.try_fetch(num, id, holder, head, crate::node_statistics::unix_now_ms())
+    }
+
+    /// The head+1 fetch for `id` is over (its block arrived, on any
+    /// connection, or its holder gave up). No-op for another id.
+    pub(crate) fn complete_tip(&self, id: &[u8; 32]) {
+        let mut g = self.tip.lock().expect("SyncLeadership tip poisoned");
+        g.slot.complete_if_matches(id);
+    }
+
+    /// `id` was applied from a block `peer` gave us.
+    pub(crate) fn note_tip_source(&self, id: [u8; 32], peer: &str) {
+        let mut g = self.tip.lock().expect("SyncLeadership tip poisoned");
+        if g.sources.len() >= TIP_SOURCES_KEPT {
+            g.sources.pop_front();
+        }
+        g.sources.push_back((id, peer.to_string()));
+    }
+
+    /// The peer `id` came from, if it was applied from one recently.
+    pub(crate) fn tip_source(&self, id: &[u8; 32]) -> Option<String> {
+        let g = self.tip.lock().expect("SyncLeadership tip poisoned");
+        g.sources.iter().rev().find(|(i, _)| i == id).map(|(_, p)| p.clone())
+    }
+
+    /// `peer`'s connection delivered and applied the head+1 block first.
+    /// Returns how many in a row it has delivered first.
+    pub(crate) fn note_first_delivery(&self, peer: &str) -> u32 {
+        let mut g = self.tip.lock().expect("SyncLeadership tip poisoned");
+        if g.first_by.as_deref() == Some(peer) {
+            g.streak = g.streak.saturating_add(1);
+        } else {
+            g.first_by = Some(peer.to_string());
+            g.streak = 1;
+        }
+        g.streak
+    }
+
+    /// The peer key of the current leader, if any.
+    pub fn leader(&self) -> Option<String> {
+        self.inner.lock().expect("SyncLeadership poisoned").leader.clone()
     }
 
     /// The node has gone back to fetching and executing blocks itself.
@@ -311,7 +417,27 @@ impl SyncLeadership {
         while self.readers_waiting() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_micros(200));
         }
-        self.apply_lock.lock().expect("SyncLeadership apply lock poisoned")
+        use std::sync::atomic::Ordering;
+        self.appliers_waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = self.apply_lock.lock();
+        self.appliers_waiting.fetch_sub(1, Ordering::SeqCst);
+        guard.expect("SyncLeadership apply lock poisoned")
+    }
+
+    /// Whether an applier is waiting for the apply lock.
+    pub fn appliers_waiting(&self) -> bool {
+        self.appliers_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// The committed-read gate the runtime gives to the RPC servers of a node
+    /// without a witness: a gated read runs under the apply lock, so no
+    /// applier publishes a block or rolls one back while it reads.
+    pub fn committed_read_gate(self: &Arc<Self>) -> tron_rpc::state::CommittedReadGate {
+        let leadership = self.clone();
+        Arc::new(move |read| {
+            let _apply = leadership.lock_apply_for_read();
+            read()
+        })
     }
 
     /// The apply lock for a short read of committed state (the confirmed RPC
@@ -1336,6 +1462,13 @@ mod fetch_pool_tests {
 pub struct SyncDriver {
     network_id: i32,
     local_poll_interval: Option<Duration>,
+    /// Fetch the head+1 block on its first announcement from whichever
+    /// connection hears of it first, leader or not, through the node-wide
+    /// slot in [`SyncLeadership`], and let a connection that keeps
+    /// delivering first take the lead. On in private-network builds, where
+    /// our own nodes announce their heads; off elsewhere (java peers'
+    /// adverts keep going to the leader only).
+    first_advert_fetch: bool,
     assisted_sync: Option<Arc<crate::assisted_sync::AssistRuntime>>,
     assist_generation: u64,
     state: StateBackends,
@@ -1621,6 +1754,7 @@ impl SyncDriver {
         Self {
             network_id: MAINNET_P2P_VERSION,
             local_poll_interval: None,
+            first_advert_fetch: false,
             state,
             blocks_backend,
             config,
@@ -1685,6 +1819,14 @@ impl SyncDriver {
     pub(crate) fn with_private_network(mut self, network_id: i32, poll_interval: Duration) -> Self {
         self.network_id = network_id;
         self.local_poll_interval = Some(poll_interval);
+        self.first_advert_fetch = true;
+        self
+    }
+
+    /// Fetch head+1 on its first announcement from any connection (see
+    /// [`SyncDriver::first_advert_fetch`]). Needs a [`SyncLeadership`].
+    pub fn with_first_advert_fetch(mut self) -> Self {
+        self.first_advert_fetch = true;
         self
     }
     pub(crate) fn tip_repoll_interval(&self) -> Duration {
@@ -2708,7 +2850,11 @@ impl SyncDriver {
     pub async fn run(&mut self, mut shutdown: broadcast::Receiver<()>) -> DriverStats {
         // Restore the block-store/head invariant first: drop any blocks
         // persisted-but-never-executed by a prior stall (M-19), so the
-        // gap is re-fetched rather than skipped as already-held.
+        // gap is re-fetched rather than skipped as already-held. Under the
+        // fleet's apply lock: the producer or another driver may already be
+        // applying a block, stored and indexed before the head moves to it.
+        let lead = self.leadership.clone();
+        let applying = lead.as_ref().map(|l| l.lock_apply());
         self.reconcile_stores_to_head();
         // Then advance the solidified pointer from already-applied on-disk
         // blocks before processing anything new. A node resumed at/near
@@ -2716,6 +2862,7 @@ impl SyncDriver {
         // would otherwise deadlock — the head-promotion gate rejects the
         // next block before any apply could advance solidity.
         self.seed_solidified_from_disk();
+        drop(applying);
 
         if self.config.peers.is_empty() && self.dynamic_pool.is_none() {
             warn!("no peers configured; sync driver idle");
@@ -3504,6 +3651,22 @@ impl SyncDriver {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         };
+        // === First-advert head+1 fetch (`first_advert_fetch`) ===
+        // `tip_fetch`: the head+1 block this connection won the node-wide
+        //   slot for — `sent` is None until its FetchInvData goes out.
+        // `tip_requested`: ids requested that way on this connection; their
+        //   Block frames are applied here whatever our role.
+        // `tip_strikes` / `tip_ignored_until`: a peer whose announced block
+        //   never comes, or comes invalid, is struck like a fork feeder and
+        //   its announcements are ignored for a while.
+        // `last_fetch_inv_at`: pacing of our FETCH_INV_DATA to this peer.
+        let tip_holder = format!("{peer}#{conn_token}");
+        let mut tip_fetch: Option<TipFetch> = None;
+        let mut tip_requested: std::collections::HashMap<[u8; 32], i64> =
+            std::collections::HashMap::new();
+        let mut tip_strikes: u32 = 0;
+        let mut tip_ignored_until: Option<Instant> = None;
+        let mut last_fetch_inv_at: Option<Instant> = None;
         // Every block id THIS connection has ever requested (id → block num).
         // java-tron caches requested hashes per connection and BAD_PROTOCOL-
         // disconnects on a re-request, so this history must outlive every pool
@@ -3738,6 +3901,9 @@ impl SyncDriver {
             /// bucket with block fetches, so it only runs when no block
             /// work is ready to send.
             FetchTx,
+            /// Request the announced head+1 block this connection holds the
+            /// node-wide slot for (`tip_fetch`). Highest priority.
+            FetchTip,
         }
 
         loop {
@@ -3830,6 +3996,57 @@ impl SyncDriver {
                         "SyncBlockChain unanswered; releasing the single-flight gate"
                     );
                     awaiting_inventory = None;
+                }
+            }
+
+            // First-advert head+1 fetch housekeeping: done once the head has
+            // reached it (from any connection); a requested block the peer
+            // has not delivered by the deadline while nobody else brought it
+            // either is a strike against the peer.
+            if let Some(t) = tip_fetch {
+                let head_now = self.head_number();
+                let deadline = self.config.fetch_block_timeout * TIP_DELIVERY_DEADLINE_TIMEOUTS;
+                let overdue = t.sent.map_or(false, |s| s.elapsed() >= deadline);
+                if head_now >= t.num || overdue {
+                    tip_fetch = None;
+                    if let Some(l) = &self.leadership {
+                        l.complete_tip(&t.id);
+                    }
+                    if head_now < t.num {
+                        // A late delivery is still applied (`tip_requested`
+                        // keeps the id); it no longer holds the slot.
+                        tip_strikes += 1;
+                        debug!(peer, block = t.num, strikes = tip_strikes,
+                            "announced block not delivered in time");
+                        if tip_strikes >= FORK_PEER_STRIKE_LIMIT {
+                            tip_strikes = 0;
+                            tip_ignored_until = Some(
+                                Instant::now() + Duration::from_millis(FORK_PEER_COOLDOWN_MS),
+                            );
+                            info!(peer, "peer announces blocks it does not deliver; \
+                                ignoring its announcements for a while");
+                        }
+                    }
+                }
+            }
+            // With first-advert fetch any connection may move the head, so
+            // the single-peer path's own view of it (the locator anchor and
+            // the head block's time, which decides whether an empty
+            // inventory means "at the tip" or "dead end") follows the store.
+            if self.first_advert_fetch && !multi_peer {
+                if let Some(h) = self.resume_head() {
+                    if prev_id.map_or(true, |p| h.num() > p.num()) {
+                        prev_id = Some(h);
+                        if let Some(ts) = BlockStore::new(self.blocks_backend.clone())
+                            .get(&h)
+                            .ok()
+                            .and_then(|b| b.block_header)
+                            .and_then(|hd| hd.raw_data)
+                            .map(|r| r.timestamp)
+                        {
+                            last_block_ts = ts;
+                        }
+                    }
                 }
             }
 
@@ -4302,11 +4519,29 @@ impl SyncDriver {
             // would starve the head+1 fetch out of that bucket. Allowed for
             // every driver (standbys included): tx propagation doesn't need
             // sync eligibility.
-            let pending: Option<PendingAction> = block_action.or_else(|| {
+            // An announced head+1 block this connection won the node-wide
+            // slot for goes first, whatever our role; it is paced only
+            // against our other FETCH_INV_DATA to this peer (the peer limits
+            // SYNC_BLOCK_CHAIN and FETCH_INV_DATA separately).
+            let tip_action = tip_fetch
+                .filter(|t| t.sent.is_none())
+                .map(|_| PendingAction::FetchTip);
+            let pending: Option<PendingAction> = tip_action.or(block_action).or_else(|| {
                 (!pending_tx_fetch_queue.is_empty()).then_some(PendingAction::FetchTx)
             });
-            let action_deadline: Option<tokio::time::Instant> = pending.map(|_| {
-                match last_request_at {
+            let tip_deadline: Option<tokio::time::Instant> = tip_fetch
+                .and_then(|t| t.sent)
+                .map(|sent| {
+                    tokio::time::Instant::from_std(
+                        sent + self.config.fetch_block_timeout * TIP_DELIVERY_DEADLINE_TIMEOUTS,
+                    )
+                });
+            let action_deadline: Option<tokio::time::Instant> = pending.map(|action| {
+                let since = match action {
+                    PendingAction::FetchTip => last_fetch_inv_at,
+                    _ => last_request_at,
+                };
+                match since {
                     Some(t) => tokio::time::Instant::from_std(t + REQ_MIN_INTERVAL),
                     None => tokio::time::Instant::now(),
                 }
@@ -4323,7 +4558,46 @@ impl SyncDriver {
                     if pending.is_some() =>
                 {
                     last_request_at = Some(Instant::now());
+                    if !matches!(pending, Some(PendingAction::AskInventory)) {
+                        last_fetch_inv_at = last_request_at;
+                    }
                     match pending.unwrap() {
+                        PendingAction::FetchTip => {
+                            let Some(mut t) = tip_fetch else { continue; };
+                            if self.head_number() >= t.num
+                                || self.already_have_canonical(t.num, &t.id)
+                            {
+                                // Brought by another connection meanwhile.
+                                tip_fetch = None;
+                                if let Some(l) = &self.leadership {
+                                    l.complete_tip(&t.id);
+                                }
+                                continue;
+                            }
+                            // Never ask this connection for an id twice
+                            // (java drops a peer that re-requests); the
+                            // history is pruned below the head, which no
+                            // later request can name.
+                            let head_now = self.head_number();
+                            fetched_ids.retain(|_, n| *n >= head_now);
+                            tip_requested.retain(|_, n| *n > head_now);
+                            fetched_ids.insert(t.id, t.num);
+                            tip_requested.insert(t.id, t.num);
+                            t.sent = Some(Instant::now());
+                            tip_fetch = Some(t);
+                            last_block_pipeline_at = Instant::now();
+                            debug!(peer, block = t.num, "fetching the announced next block");
+                            if let Err(e) = tron_net::sync::send_fetch_inv_data(
+                                &mut conn,
+                                &[t.id.to_vec()],
+                            )
+                            .await
+                            {
+                                return PeerOutcome::PeerFailure(format!(
+                                    "send_fetch_inv_data (announced block): {e}"
+                                ));
+                            }
+                        }
                         PendingAction::FetchChunk => {
                             let to_fetch: Vec<Vec<u8>> = if multi_peer {
                                 // Claim ids inside OUR peer's offered window
@@ -4407,8 +4681,21 @@ impl SyncDriver {
                             } else {
                                 // safe: pending is `AskInventory` only when prev_id is Some.
                                 let id = prev_id.expect("AskInventory requires prev_id");
+                                // With first-advert fetch the head may have
+                                // come from another peer that this one has
+                                // not caught up with: a locator of the head
+                                // alone would share no block with it (java
+                                // and our server close on that). The full
+                                // summary always shares one.
+                                let mut locator = vec![id];
+                                if self.first_advert_fetch {
+                                    let summary = self.build_chain_summary();
+                                    if !summary.is_empty() {
+                                        locator = summary;
+                                    }
+                                }
                                 if let Err(e) =
-                                    tron_net::sync::send_sync_request(&mut conn, &[id]).await
+                                    tron_net::sync::send_sync_request(&mut conn, &locator).await
                                 {
                                     return PeerOutcome::PeerFailure(format!(
                                         "send_sync_request (continue): {e}"
@@ -4451,6 +4738,14 @@ impl SyncDriver {
                 // can take over promptly. Leaders skip this (their loop is
                 // already driven by the constant block stream).
                 _ = tokio::time::sleep(Duration::from_secs(5)), if !am_leader => {
+                    continue;
+                }
+                // An announced block requested here and not yet delivered:
+                // wake at its deadline so the loop top settles it (and frees
+                // this connection for the next announcement) on time.
+                _ = tokio::time::sleep_until(tip_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if tip_deadline.is_some() =>
+                {
                     continue;
                 }
                 // Leader drain tick (pool path): apply blocks delivered by
@@ -4559,51 +4854,40 @@ impl SyncDriver {
                 reg.touch(peer, |s| s.last_interactive_ms = now_ms);
             }
 
-            // Per-frame-type rate limit. Registered types
+            // Per-frame-type rate limit (`meter_frame`). Registered types
             // (SYNC_BLOCK_CHAIN, FETCH_INV_DATA, P2P_DISCONNECT) gate
-            // through a token bucket; on bucket-empty the frame is
-            // dropped. Unregistered types pass through unlimited.
-            if !p2p_rate_limiter.try_acquire(frame.ty.as_byte()) {
-                if let Some(m) = &self.metrics {
-                    m.inc_p2p_rate_limited();
+            // through a token bucket; unregistered types pass unlimited.
+            // A request the peer waits on and asks only once is answered
+            // late, never dropped; the rest over the limit are dropped.
+            match meter_frame(&p2p_rate_limiter, &frame).await {
+                Metered::Pass => {}
+                Metered::Delayed(wait) => {
+                    if let Some(m) = &self.metrics {
+                        m.inc_p2p_rate_limited();
+                        m.inc_p2p_rate_delayed();
+                    }
+                    debug!(
+                        peer,
+                        ty = ?frame.ty,
+                        wait_ms = wait.as_millis() as u64,
+                        "P2P rate limit: let through to handling after a wait"
+                    );
                 }
-                // An over-limit SYNC_BLOCK_CHAIN must not leave the peer
-                // waiting: the requester has no retry and sits on
-                // `syncChainRequested` until its `PeerStatusCheck` gives up
-                // (TIME_OUT once nothing moved for the 30 s block-update
-                // timeout). java answers it with a disconnect; we answer
-                // it late instead — the next permit is at most one
-                // refill interval away (1/3 s at the default rate), far
-                // inside that budget, and the connection to a peer that
-                // is merely quick survives. Only a wait no sane rate
-                // produces still closes the connection.
-                match over_limit_action(
-                    frame.ty,
-                    p2p_rate_limiter.time_to_permit(frame.ty.as_byte()),
-                ) {
-                    OverLimit::Drop => {
-                        debug!(ty = ?frame.ty, "P2P rate limit: dropping frame");
-                        continue;
+                Metered::Dropped => {
+                    if let Some(m) = &self.metrics {
+                        m.inc_p2p_rate_limited();
                     }
-                    OverLimit::AnswerAfter(wait) => {
-                        debug!(
-                            peer,
-                            wait_ms = wait.as_millis() as u64,
-                            "P2P rate limit: delaying the answer to SyncBlockChain"
-                        );
-                        tokio::time::sleep(wait).await;
-                        // This loop is the bucket's only taker, so the
-                        // permit waited for is there; if it is not, serve
-                        // anyway rather than leave the peer without a reply.
-                        let _ = p2p_rate_limiter.try_acquire(frame.ty.as_byte());
+                    debug!(peer, ty = ?frame.ty, "P2P rate limit: dropping frame");
+                    continue;
+                }
+                Metered::Close => {
+                    if let Some(m) = &self.metrics {
+                        m.inc_p2p_rate_limited();
                     }
-                    OverLimit::Close => {
-                        return PeerOutcome::PeerFailure(
-                            "peer's SyncBlockChain exceeded the rate limit; \
-                             disconnecting (java BAD_PROTOCOL)"
-                                .to_string(),
-                        );
-                    }
+                    return PeerOutcome::PeerFailure(format!(
+                        "peer's {:?} exceeded the rate limit; disconnecting (java BAD_PROTOCOL)",
+                        frame.ty
+                    ));
                 }
             }
 
@@ -4696,10 +4980,45 @@ impl SyncDriver {
                                             }
                                         }
                                     }
-                                } else {
+                                } else if !self.first_advert_fetch || am_worker {
                                     pending_fetch_queue.push_back(hash);
                                 }
                                 continue;
+                            }
+                            // First-advert fetch: whichever connection hears
+                            // of head+1 first takes the node-wide slot and
+                            // fetches it from its own peer — only an id this
+                            // peer announced, never twice on this connection.
+                            if self.first_advert_fetch {
+                                if let Some(l) = &self.leadership {
+                                    if tip_ignored_until.map_or(false, |t| Instant::now() < t)
+                                        || tip_fetch.is_some()
+                                        || fetched_ids.contains_key(&raw)
+                                    {
+                                        continue;
+                                    }
+                                    match l.claim_tip(
+                                        block_num,
+                                        raw,
+                                        head,
+                                        &tip_holder,
+                                        self.config.fetch_block_timeout,
+                                    ) {
+                                        crate::fetch_block::FetchDecision::Dispatch => {
+                                            tip_fetch = Some(TipFetch {
+                                                id: raw,
+                                                num: block_num,
+                                                sent: None,
+                                            });
+                                        }
+                                        _ => debug!(
+                                            block_num,
+                                            head,
+                                            "announced block not next or taken by another connection"
+                                        ),
+                                    }
+                                    continue;
+                                }
                             }
                             match fetch_block_scheduler.try_fetch(
                                 block_num,
@@ -4834,10 +5153,37 @@ impl SyncDriver {
                                         }
                                     }
                                 }
-                            } else {
+                            } else if !self.first_advert_fetch || am_worker {
                                 pending_fetch_queue.push_back(b.hash.clone());
                             }
                             continue;
+                        }
+                        // First-advert fetch, as in the Inventory(BLOCK) arm.
+                        if self.first_advert_fetch {
+                            if let Some(l) = &self.leadership {
+                                if BlockId::from_raw(raw).num() as i64 != b.number
+                                    || tip_ignored_until.map_or(false, |t| Instant::now() < t)
+                                    || tip_fetch.is_some()
+                                    || fetched_ids.contains_key(&raw)
+                                {
+                                    continue;
+                                }
+                                if l.claim_tip(
+                                    b.number,
+                                    raw,
+                                    head,
+                                    &tip_holder,
+                                    self.config.fetch_block_timeout,
+                                ) == crate::fetch_block::FetchDecision::Dispatch
+                                {
+                                    tip_fetch = Some(TipFetch {
+                                        id: raw,
+                                        num: b.number,
+                                        sent: None,
+                                    });
+                                }
+                                continue;
+                            }
                         }
                         match fetch_block_scheduler.try_fetch(
                             b.number,
@@ -4976,11 +5322,22 @@ impl SyncDriver {
                             appended = chain_inv.ids.len().saturating_sub(1);
                         }
                     } else {
+                        let head_now = self.head_number();
                         for b in chain_inv.ids.iter().skip(1) {
                             if let Ok(raw) = <[u8; 32]>::try_from(b.hash.as_slice()) {
                                 if BlockId::from_raw(raw).num() as i64 == b.number {
                                     ahead_peer.note_advertised(b.number);
                                     my_peer_tip = my_peer_tip.max(b.number);
+                                    // A listed block counts for the network
+                                    // tip as on the pool path, inside the
+                                    // same sane window above our head.
+                                    if b.number > head_now
+                                        && b.number <= head_now + SANE_TIP_AHEAD
+                                    {
+                                        if let Some(l) = &self.leadership {
+                                            l.observe_network_tip(b.number);
+                                        }
+                                    }
                                 }
                             }
                             pending_fetch_queue.push_back(b.hash.clone());
@@ -5147,6 +5504,11 @@ impl SyncDriver {
                     // hash check inside `complete_if_matches`.
                     if let Ok(id) = block_id_from_block(&block) {
                         fetch_block_scheduler.complete_if_matches(id.as_bytes());
+                        if self.first_advert_fetch {
+                            if let Some(l) = &self.leadership {
+                                l.complete_tip(id.as_bytes());
+                            }
+                        }
                     }
                     // Tip-test / follow-tip mode short-circuit: just count +
                     // display. No validation, no execution, no fork tree, no
@@ -5225,6 +5587,72 @@ impl SyncDriver {
                         }
                         continue;
                     }
+                    // A head+1 block fetched on its announcement: applied
+                    // here under the fleet apply lock whatever our role — the
+                    // shared fork tree and the canonical-id check make a
+                    // block another connection already brought a no-op.
+                    let tip_block = block_id_from_block(&block)
+                        .ok()
+                        .filter(|id| tip_requested.remove(id.as_bytes()).is_some());
+                    if let Some(id) = tip_block {
+                        if matches!(tip_fetch, Some(t) if t.id == *id.as_bytes()) {
+                            tip_fetch = None;
+                        }
+                        if self.already_have_canonical(block_num, id.as_bytes()) {
+                            continue;
+                        }
+                        let head_before_apply = self.head_number();
+                        let disposition = tron_rpc::blocking::run_blocking(|| {
+                            let lead = self.leadership.clone();
+                            let _apply_guard = lead.as_ref().map(|l| l.lock_apply());
+                            self.apply_block(
+                                &block,
+                                raw_block_bytes,
+                                block_num,
+                                peer,
+                                &mut prev_id,
+                                &mut last_block_ts,
+                            )
+                        });
+                        match disposition {
+                            BlockDisposition::Applied => {
+                                tip_strikes = 0;
+                                ahead_peer.note_requested_block(
+                                    block_num, head_before_apply, Instant::now(),
+                                );
+                                if let Some(l) = self.leadership.clone() {
+                                    l.note_tip_source(*id.as_bytes(), peer);
+                                    let streak = l.note_first_delivery(peer);
+                                    if !am_leader && streak >= TIP_FIRST_DELIVERIES_TO_LEAD {
+                                        let from = l.leader().unwrap_or_default();
+                                        if l.try_preempt(peer, PREEMPT_COOLDOWN) {
+                                            info!(
+                                                peer,
+                                                from = from.as_str(),
+                                                block = block_num,
+                                                first_in_a_row = streak,
+                                                "block source changed: this peer keeps bringing the next block first"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            BlockDisposition::Failed(_) => {
+                                tip_strikes += 1;
+                                if tip_strikes >= FORK_PEER_STRIKE_LIMIT {
+                                    tip_strikes = 0;
+                                    tip_ignored_until = Some(
+                                        Instant::now()
+                                            + Duration::from_millis(FORK_PEER_COOLDOWN_MS),
+                                    );
+                                    info!(peer, "peer's announced blocks keep failing; \
+                                        ignoring its announcements for a while");
+                                }
+                            }
+                            BlockDisposition::Known | BlockDisposition::Churn(_) => {}
+                        }
+                        continue;
+                    }
                     // Multi-peer pool path: every worker (leader or standby)
                     // deposits the block it fetched into the shared pool; only
                     // the leader applies, draining the pool in chain order.
@@ -5290,7 +5718,7 @@ impl SyncDriver {
                     // synchronous apply off the async worker so it can't
                     // starve the co-located RPC accept loop (no-op off the
                     // multi-threaded runtime; see `tron_rpc::blocking`).
-                    tron_rpc::blocking::run_blocking(|| {
+                    let disposition = tron_rpc::blocking::run_blocking(|| {
                         // Fleet single-applier lock, held across the apply. No
                         // pipeline on this path, so the commit is synchronous
                         // and one block wide is the right granularity. `lead`
@@ -5305,8 +5733,16 @@ impl SyncDriver {
                             peer,
                             &mut prev_id,
                             &mut last_block_ts,
-                        );
+                        )
                     });
+                    // The leader brought this block: it breaks any run of
+                    // first deliveries by another connection.
+                    if self.first_advert_fetch && disposition == BlockDisposition::Applied {
+                        if let (Some(l), Ok(id)) = (&self.leadership, block_id_from_block(&block)) {
+                            l.note_tip_source(*id.as_bytes(), peer);
+                            l.note_first_delivery(peer);
+                        }
+                    }
                     if let Ok(id) = block_id_from_block(&block) {
                         if self.already_have_canonical(block_num, id.as_bytes()) {
                             ahead_peer.note_requested_block(
@@ -7079,8 +7515,9 @@ impl SyncDriver {
     ///
     /// Removing the orphans restores the invariant that the block stores
     /// never lead the executed head, so the gap is cleanly re-fetched and
-    /// re-executed. Runs once at startup before any peer work, so nothing
-    /// races the deletes; bounded by the reversible window as a backstop.
+    /// re-executed. Runs at each driver's start under the fleet's apply lock,
+    /// so a block another applier is in the middle of is never taken for an
+    /// orphan; bounded by the reversible window as a backstop.
     fn reconcile_stores_to_head(&mut self) {
         let head = self.head_number();
         let Some(bi_backend) = self.state.block_index.clone() else {
@@ -7999,9 +8436,14 @@ pub fn serve_sync_block_chain_ids(
 ) -> (Vec<BlockId>, i64) {
     // The locator is dense near the peer's head and sparse below; keep the
     // highest entry whose id matches our main-chain block at that number.
+    // Only up to our head: while a block is applied the index holds it
+    // before the head moves to it, and a locator naming it (a producer's
+    // poll right after it produced it) would otherwise pick it as the
+    // shared block and serve nothing — read as "no common block" and the
+    // peer disconnected.
     let mut common: Option<i64> = None;
     for entry in locator {
-        if entry.hash.len() != 32 {
+        if entry.hash.len() != 32 || !(0..=our_head).contains(&entry.number) {
             continue;
         }
         let mut raw = [0u8; 32];
@@ -8114,22 +8556,83 @@ enum OverLimit {
     Close,
 }
 
-/// Longest an over-limit `SyncBlockChain` answer is held back. The default
-/// rate needs a third of a second; a requester gives up after tens of
-/// seconds. Beyond this the limit was configured to refuse, not to pace.
+/// A `FetchInvData` of transactions. Decoded only for a frame already over
+/// its limit; an undecodable payload is not one.
+fn is_transaction_fetch(frame: &Frame) -> bool {
+    use prost::Message as _;
+    frame.ty == MessageType::FetchInvData
+        && tron_proto::Inventory::decode(frame.payload.as_ref())
+            .is_ok_and(|inv| inv.r#type == tron_proto::inventory::InventoryType::Trx as i32)
+}
+
+/// Longest an over-limit request is held back before it is answered. The
+/// default rate needs a third of a second; a requester gives up after tens
+/// of seconds. Beyond this the limit was configured to refuse, not to pace.
 const SYNC_REQUEST_MAX_DELAY: Duration = Duration::from_secs(2);
 
-/// `SyncBlockChain` is a request whose sender waits for the reply and does
-/// not retry, so it is never dropped silently: it is answered late, or the
-/// connection is closed when the wait (`time_to_permit` of its bucket) is
-/// unreasonable. Every other limited type keeps the plain drop.
-fn over_limit_action(ty: MessageType, time_to_permit: Option<Duration>) -> OverLimit {
-    if ty != MessageType::SyncBlockChain {
+/// Requests whose sender waits for the reply and does not ask again are
+/// never dropped silently: answered late, or the connection is closed when
+/// the wait (`time_to_permit` of its bucket) is unreasonable.
+///   * `SyncBlockChain`: the requester sits on `syncChainRequested` until
+///     its `PeerStatusCheck` gives up; java answers over the limit with a
+///     disconnect, we answer late and keep a connection that is merely quick.
+///   * `FetchInvData` of transactions: a peer asks for the bodies of what we
+///     advertised once. Dropped, its transactions never reached it — with two
+///     of a producer's paced fetches read close together (this node applying
+///     a block in between) a private stand lost 19 of 1000 operations.
+/// Every other limited type (block fetches, undecodable payloads, unknown
+/// inventory types, disconnects) keeps java's plain drop.
+fn over_limit_action(frame: &Frame, time_to_permit: Option<Duration>) -> OverLimit {
+    if frame.ty != MessageType::SyncBlockChain && !is_transaction_fetch(frame) {
         return OverLimit::Drop;
     }
     match time_to_permit {
         Some(wait) if wait <= SYNC_REQUEST_MAX_DELAY => OverLimit::AnswerAfter(wait),
         _ => OverLimit::Close,
+    }
+}
+
+/// What the per-type limit made of one inbound frame.
+#[derive(Debug, PartialEq)]
+enum Metered {
+    /// A permit was there: serve now.
+    Pass,
+    /// Over the limit, then let through to handling once the permit was
+    /// paid: the sum of the waits asked for (sleeps, not the clock).
+    Delayed(Duration),
+    /// Over the limit: ignore the frame.
+    Dropped,
+    /// Over the limit with an unreasonable wait: close the connection.
+    Close,
+}
+
+/// The driver's rate decision for `frame`, waiting where `over_limit_action`
+/// says to answer late. The permit is paid before the frame is served: the
+/// wait is repeated while the bucket still has none (the refill is float
+/// arithmetic), within `SYNC_REQUEST_MAX_DELAY` in all.
+async fn meter_frame(limiter: &crate::p2p_rate_limiter::P2pRateLimiter, frame: &Frame) -> Metered {
+    let ty = frame.ty.as_byte();
+    if limiter.try_acquire(ty) {
+        return Metered::Pass;
+    }
+    match over_limit_action(frame, limiter.time_to_permit(ty)) {
+        OverLimit::Drop => Metered::Dropped,
+        OverLimit::Close => Metered::Close,
+        OverLimit::AnswerAfter(first) => {
+            let mut waited = Duration::ZERO;
+            let mut wait = first;
+            loop {
+                tokio::time::sleep(wait).await;
+                waited += wait;
+                if limiter.try_acquire(ty) {
+                    return Metered::Delayed(waited);
+                }
+                wait = limiter.time_to_permit(ty).unwrap_or(Duration::ZERO).max(Duration::from_millis(1));
+                if waited + wait > SYNC_REQUEST_MAX_DELAY {
+                    return Metered::Close;
+                }
+            }
+        }
     }
 }
 
@@ -9018,7 +9521,7 @@ mod trx_inventory_tests {
         [byte; 32]
     }
 
-    fn build_signed_transfer_bytes(seed: u8) -> Vec<u8> {
+    pub(super) fn build_signed_transfer_bytes(seed: u8) -> Vec<u8> {
         use tron_proto::transaction::{contract::ContractType, Contract, Raw};
         use tron_proto::{Transaction, TransferContract};
         let mut owner = [0u8; 21];
@@ -9971,44 +10474,128 @@ mod solidify_tests {
         assert!(!l.claim_from_exhausted("fourth", Duration::ZERO, Duration::ZERO));
     }
 
+    fn inventory_fetch(ty: i32, ids: Vec<Vec<u8>>) -> Frame {
+        use prost::Message as _;
+        Frame {
+            ty: MessageType::FetchInvData,
+            payload: Bytes::from(tron_proto::Inventory { r#type: ty, ids }.encode_to_vec()),
+        }
+    }
+
+    /// Two fetches of transactions read back to back at 3/s: through the
+    /// driver's own rate decision and serving, both are answered — the
+    /// second after waiting for, and paying, the next permit.
+    #[tokio::test]
+    async fn over_limit_transaction_fetches_are_answered_late_not_lost() {
+        use prost::Message as _;
+        use super::trx_inventory_tests::build_signed_transfer_bytes;
+        use tokio::io::duplex;
+        use tron_mempool::{MempoolConfig, TxMempool};
+        use tron_net::PeerConnection;
+        let trx = tron_proto::inventory::InventoryType::Trx as i32;
+        let mempool = TxMempool::new(MempoolConfig::default());
+        let id1 = mempool.submit(&build_signed_transfer_bytes(51)).unwrap();
+        let id2 = mempool.submit(&build_signed_transfer_bytes(52)).unwrap();
+        let limiter = crate::p2p_rate_limiter::P2pRateLimiter::new();
+        limiter.register(MessageType::FetchInvData.as_byte(), 3.0);
+        let (a_s, b_s) = duplex(64 * 1024);
+        let mut us = PeerConnection::new(a_s);
+        let mut peer = PeerConnection::new(b_s);
+        let mut outcomes = Vec::new();
+        for id in [id1, id2] {
+            let frame = inventory_fetch(trx, vec![id.to_vec()]);
+            let metered = meter_frame(&limiter, &frame).await;
+            assert!(matches!(metered, Metered::Pass | Metered::Delayed(_)), "{metered:?}");
+            outcomes.push(metered);
+            serve_tx_fetch_inv_data(&mut us, frame.payload, Some(&mempool), None, "test-peer")
+                .await
+                .expect("serve ok");
+        }
+        assert_eq!(outcomes[0], Metered::Pass);
+        let Metered::Delayed(wait) = outcomes[1] else { panic!("second fetch: {:?}", outcomes[1]) };
+        assert!(wait > Duration::ZERO && wait <= SYNC_REQUEST_MAX_DELAY, "{wait:?}");
+        assert!(!limiter.try_acquire(MessageType::FetchInvData.as_byte()), "the waited permit was spent");
+        for expected in [id1, id2] {
+            let frame = tokio::time::timeout(Duration::from_secs(5), peer.next_frame())
+                .await
+                .expect("an answer within 5 s")
+                .unwrap()
+                .expect("an answer to every fetch");
+            assert_eq!(frame.ty, MessageType::Trxs);
+            let batch = tron_proto::Transactions::decode(frame.payload).unwrap();
+            assert_eq!(batch.transactions.len(), 1);
+            let raw = batch.transactions[0].raw_data.as_ref().unwrap().encode_to_vec();
+            assert_eq!(tron_crypto::hash::sha256(&raw), expected);
+        }
+    }
+
+    /// Over the limit, block fetches, undecodable payloads, unknown
+    /// inventory types and disconnects are dropped as before; a fetch of
+    /// transactions whose wait is unreasonable closes the connection.
+    #[tokio::test]
+    async fn over_limit_other_frames_are_dropped_and_an_unreasonable_wait_closes() {
+        let fetch = MessageType::FetchInvData.as_byte();
+        let limiter = crate::p2p_rate_limiter::P2pRateLimiter::new();
+        limiter.register(fetch, 3.0);
+        limiter.register(MessageType::P2pDisconnect.as_byte(), 3.0);
+        assert!(limiter.try_acquire(fetch));
+        assert!(limiter.try_acquire(MessageType::P2pDisconnect.as_byte()));
+        let block = inventory_fetch(tron_proto::inventory::InventoryType::Block as i32, vec![vec![1; 32]]);
+        let unknown = inventory_fetch(7, vec![vec![1; 32]]);
+        let garbage = Frame { ty: MessageType::FetchInvData, payload: Bytes::from_static(&[0xff, 0xff]) };
+        let disconnect = Frame { ty: MessageType::P2pDisconnect, payload: Bytes::new() };
+        for frame in [&block, &unknown, &garbage, &disconnect] {
+            assert_eq!(meter_frame(&limiter, frame).await, Metered::Dropped, "{:?}", frame.ty);
+        }
+        // A rate that needs ten seconds a permit: refused at once, unserved.
+        limiter.register(fetch, 0.1);
+        assert!(limiter.try_acquire(fetch));
+        let trx = inventory_fetch(tron_proto::inventory::InventoryType::Trx as i32, vec![vec![1; 32]]);
+        let started = std::time::Instant::now();
+        assert_eq!(meter_frame(&limiter, &trx).await, Metered::Close);
+        assert!(started.elapsed() < Duration::from_millis(100), "no wait before refusing");
+    }
+
     /// The request a peer waits on is answered late, not dropped and not
     /// refused; the connection closes only when the wait is unreasonable.
     /// The other limited types keep java's plain drop.
     #[test]
     fn over_limit_sync_request_is_answered_late_and_others_are_dropped() {
-        let sync = MessageType::SyncBlockChain;
+        let sync = Frame { ty: MessageType::SyncBlockChain, payload: Bytes::new() };
         let limiter = crate::p2p_rate_limiter::P2pRateLimiter::new();
-        limiter.register(sync.as_byte(), 3.0);
-        assert!(limiter.try_acquire(sync.as_byte()));
-        assert!(!limiter.try_acquire(sync.as_byte()));
+        limiter.register(sync.ty.as_byte(), 3.0);
+        assert!(limiter.try_acquire(sync.ty.as_byte()));
+        assert!(!limiter.try_acquire(sync.ty.as_byte()));
         // At 3 per second the next permit is at most a third of a second away.
-        let wait = limiter.time_to_permit(sync.as_byte()).unwrap();
+        let wait = limiter.time_to_permit(sync.ty.as_byte()).unwrap();
         assert!(wait > Duration::ZERO && wait <= Duration::from_millis(334), "{wait:?}");
-        assert_eq!(over_limit_action(sync, Some(wait)), OverLimit::AnswerAfter(wait));
+        assert_eq!(over_limit_action(&sync, Some(wait)), OverLimit::AnswerAfter(wait));
         // Margin for the float arithmetic of the refill, not for timing.
         std::thread::sleep(wait + Duration::from_millis(20));
-        assert!(limiter.try_acquire(sync.as_byte()), "the permit waited for is there");
+        assert!(limiter.try_acquire(sync.ty.as_byte()), "the permit waited for is there");
 
         assert_eq!(
-            over_limit_action(sync, Some(SYNC_REQUEST_MAX_DELAY)),
+            over_limit_action(&sync, Some(SYNC_REQUEST_MAX_DELAY)),
             OverLimit::AnswerAfter(SYNC_REQUEST_MAX_DELAY)
         );
         assert_eq!(
-            over_limit_action(sync, Some(SYNC_REQUEST_MAX_DELAY + Duration::from_millis(1))),
+            over_limit_action(&sync, Some(SYNC_REQUEST_MAX_DELAY + Duration::from_millis(1))),
             OverLimit::Close
         );
         // A rate of zero never refills: refuse.
-        limiter.register(sync.as_byte(), 0.0);
-        assert!(limiter.try_acquire(sync.as_byte()));
+        limiter.register(sync.ty.as_byte(), 0.0);
+        assert!(limiter.try_acquire(sync.ty.as_byte()));
         assert_eq!(
-            over_limit_action(sync, limiter.time_to_permit(sync.as_byte())),
+            over_limit_action(&sync, limiter.time_to_permit(sync.ty.as_byte())),
             OverLimit::Close
         );
-        assert_eq!(
-            over_limit_action(MessageType::FetchInvData, Some(Duration::from_millis(10))),
-            OverLimit::Drop
-        );
-        assert_eq!(over_limit_action(MessageType::P2pDisconnect, None), OverLimit::Drop);
+        let block = inventory_fetch(tron_proto::inventory::InventoryType::Block as i32, vec![vec![1; 32]]);
+        assert_eq!(over_limit_action(&block, Some(Duration::from_millis(10))), OverLimit::Drop);
+        let trx = inventory_fetch(tron_proto::inventory::InventoryType::Trx as i32, vec![vec![1; 32]]);
+        let wait = Duration::from_millis(10);
+        assert_eq!(over_limit_action(&trx, Some(wait)), OverLimit::AnswerAfter(wait));
+        let disconnect = Frame { ty: MessageType::P2pDisconnect, payload: Bytes::new() };
+        assert_eq!(over_limit_action(&disconnect, None), OverLimit::Drop);
     }
 
     /// The case from the field: Hello head 88776108, our head 88776100, and
@@ -10387,6 +10974,46 @@ mod solidify_tests {
         assert_eq!(remain, 0, "nothing beyond our head");
     }
 
+    /// A block being applied is in the index before the head moves to it.
+    /// A peer's locator naming that block (its producer's poll right after
+    /// producing it) is served from the highest shared block at or below
+    /// our head — not answered with nothing, which the inbound server
+    /// reads as "no common block" and disconnects (stand B, 2026-12-22).
+    #[test]
+    fn serve_sync_block_chain_ignores_a_block_indexed_ahead_of_the_head() {
+        let head = 3131i64;
+        let (driver, ids) = driver_with_chain(head + 1);
+        // The head as the store has it while block head+1 is applied.
+        DynamicPropertiesStore::new(driver.state.dyn_props.clone()).save_latest_block_header_number(head);
+        // The producer's summary at head+1: ..., head-1, head+1.
+        let locator = locator_of(&ids, &[1, 1567, 2350, 2742, 2938, 3036, 3085, 3109, 3121, 3127, 3130, head + 1]);
+        let (served, remain) = driver.serve_sync_block_chain(&locator);
+        assert_eq!(served.first().map(|id| id.num() as i64), Some(3130), "shared block at or below our head");
+        assert_eq!(served.last().map(|id| id.num() as i64), Some(head), "served up to our head, not past it");
+        assert_eq!(served.len(), 2);
+        assert_eq!(remain, 0);
+        // Sparse: the block being applied and one deep match only — served
+        // from that match, one batch, the rest counted up to our head.
+        let (served, remain) = driver.serve_sync_block_chain(&locator_of(&ids, &[1, head + 1]));
+        assert_eq!(served.first().map(|id| id.num() as i64), Some(1));
+        assert_eq!(served.last().map(|id| id.num() as i64), Some(2001));
+        assert!(served.windows(2).all(|w| w[1].num() == w[0].num() + 1), "contiguous run");
+        assert_eq!(remain, head - 2001);
+        // That block alone shares nothing we may serve from.
+        let (served, remain) = driver.serve_sync_block_chain(&locator_of(&ids, &[head + 1]));
+        assert!(served.is_empty());
+        assert_eq!(remain, 0);
+        // Once the head moved to it, it is the shared block again.
+        DynamicPropertiesStore::new(driver.state.dyn_props.clone()).save_latest_block_header_number(head + 1);
+        let (served, remain) = driver.serve_sync_block_chain(&locator_of(&ids, &[head + 1]));
+        assert_eq!(served, vec![ids[&(head + 1)]]);
+        assert_eq!(remain, 0);
+        let (served, remain) = driver.serve_sync_block_chain(&locator);
+        assert_eq!(served.first().map(|id| id.num() as i64), Some(head + 1));
+        assert_eq!(served.len(), 1);
+        assert_eq!(remain, 0);
+    }
+
     #[test]
     fn serve_sync_block_chain_caps_batch_and_reports_remain() {
         // From a deep common ancestor we send at most SYNC_FETCH_BATCH_NUM
@@ -10558,6 +11185,55 @@ mod leadership_tests {
     use std::time::Duration;
 
     const STALE: Duration = Duration::from_millis(40);
+
+    fn id(num: u64, tag: u8) -> [u8; 32] {
+        let mut raw = [tag; 32];
+        raw[..8].copy_from_slice(&num.to_be_bytes());
+        raw
+    }
+
+    /// One head+1 fetch for the whole node: the first connection to hear of
+    /// the block takes it, the others are told to stay quiet until it
+    /// arrives or its budget (half the fetch timeout) runs out.
+    #[test]
+    fn the_next_block_is_fetched_by_one_connection_at_a_time() {
+        use crate::fetch_block::FetchDecision::*;
+        let l = SyncLeadership::new();
+        let t = Duration::from_millis(200);
+        assert_eq!(l.claim_tip(11, id(11, 1), 10, "p#1", t), Dispatch);
+        assert_eq!(l.claim_tip(11, id(11, 1), 10, "b#2", t), Defer, "held by p#1");
+        assert_eq!(l.claim_tip(12, id(12, 1), 10, "b#2", t), NotNextBlock);
+        l.complete_tip(&id(11, 9));
+        assert_eq!(l.claim_tip(11, id(11, 1), 10, "b#2", t), Defer, "another id frees nothing");
+        l.complete_tip(&id(11, 1));
+        assert_eq!(l.claim_tip(12, id(12, 1), 11, "b#2", t), Dispatch, "arrival frees the slot");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(l.claim_tip(12, id(12, 1), 11, "p#1", t), Dispatch, "budget ran out");
+    }
+
+    #[test]
+    fn first_deliveries_count_in_a_row_per_peer() {
+        let l = SyncLeadership::new();
+        assert_eq!(l.note_first_delivery("p"), 1);
+        assert_eq!(l.note_first_delivery("p"), 2);
+        assert_eq!(l.note_first_delivery("b"), 1, "another peer breaks the run");
+        assert_eq!(l.note_first_delivery("p"), 1);
+        assert_eq!(l.note_first_delivery("p"), 2);
+        assert_eq!(l.note_first_delivery("p"), 3);
+    }
+
+    #[test]
+    fn a_block_source_is_remembered_for_recent_blocks_only() {
+        let l = SyncLeadership::new();
+        l.note_tip_source(id(1, 1), "p");
+        assert_eq!(l.tip_source(&id(1, 1)).as_deref(), Some("p"));
+        assert_eq!(l.tip_source(&id(1, 2)), None);
+        for n in 2..=(super::TIP_SOURCES_KEPT as u64 + 1) {
+            l.note_tip_source(id(n, 1), "b");
+        }
+        assert_eq!(l.tip_source(&id(1, 1)), None, "oldest forgotten");
+        assert_eq!(l.tip_source(&id(2, 1)).as_deref(), Some("b"));
+    }
 
     #[test]
     fn first_claimant_leads_and_blocks_others() {
@@ -11246,6 +11922,88 @@ mod pipelined_apply_tests {
         for id in &ids[1..] {
             assert_eq!(pool.locate(id), "untracked");
         }
+    }
+
+    /// A driver that starts while a block is being applied — stored and
+    /// indexed, the head not yet on it — leaves the block alone: only one that
+    /// nobody is applying is an orphan of a former run. Deleted, it would be a
+    /// hole in the chain this node then serves, and no follower would pass it.
+    #[test]
+    fn a_starting_driver_leaves_the_block_that_is_being_applied() {
+        let state = mem_state();
+        let blocks_be = mem();
+        let index = BlockIndexStore::new(state.block_index.clone().unwrap());
+        let blocks = BlockStore::new(blocks_be.clone());
+        let head = DynamicPropertiesStore::new(state.dyn_props.clone());
+        let leadership = Arc::new(SyncLeadership::new());
+        let mut driver = driver_with(state.clone(), blocks_be).with_leadership(leadership.clone());
+
+        // The applier (the producer or another driver) is in the middle of
+        // block 1: its bytes and index entry are written, the head is not.
+        let applying = leadership.lock_apply();
+        head.save_latest_block_header_number(0);
+        let block = signed_block(1, [0u8; 32]);
+        let id = block_id_from_block(&block).unwrap();
+        blocks.put(&id, &block).unwrap();
+        index.put(&id).unwrap();
+
+        std::thread::scope(|s| {
+            let started = s.spawn(move || {
+                let (_stop, shutdown) = broadcast::channel(1);
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(driver.run(shutdown))
+            });
+            // It either waits for the applier or is through its start.
+            while !leadership.appliers_waiting() && !started.is_finished() {
+                std::thread::yield_now();
+            }
+            head.save_latest_block_header_number(1);
+            drop(applying);
+            started.join().unwrap();
+        });
+        assert!(index.get(1).is_ok(), "the index lost the block that was being applied");
+        assert!(blocks.get(&id).is_ok(), "the store lost the block that was being applied");
+    }
+
+    /// What a stop in the middle of a block left — its bytes and index entry,
+    /// the head not on it, nobody applying it — is cleared by the start, and
+    /// the same block is then taken and executed as a new one.
+    #[test]
+    fn a_starting_driver_clears_a_block_cut_short_and_takes_it_again() {
+        let state = mem_state();
+        let blocks_be = mem();
+        let index = BlockIndexStore::new(state.block_index.clone().unwrap());
+        let blocks = BlockStore::new(blocks_be.clone());
+        let head = DynamicPropertiesStore::new(state.dyn_props.clone());
+        let leadership = Arc::new(SyncLeadership::new());
+        let mut driver = driver_with(state.clone(), blocks_be)
+            .with_undo_store(tron_chainbase::BlockUndoStore::new(mem()))
+            .with_leadership(leadership.clone());
+        let first = signed_block(1, [0u8; 32]);
+        let first_id = block_id_from_block(&first).unwrap();
+        assert!(matches!(driver.accept_block(&first, None), AcceptOutcome::Accepted(_)));
+        let cut = signed_block(2, *first_id.as_bytes());
+        let id = block_id_from_block(&cut).unwrap();
+        blocks.put(&id, &cut).unwrap();
+        index.put(&id).unwrap();
+        assert_eq!(head.latest_block_header_number(), Some(1));
+
+        let (_stop, shutdown) = broadcast::channel(1);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(driver.run(shutdown));
+        assert!(index.get(2).is_err() && blocks.get(&id).is_err(), "the block cut short is cleared");
+        assert!(index.get(1).is_ok() && blocks.get(&first_id).is_ok(), "the executed one stays");
+        drop(leadership.lock_apply_for_read());
+
+        assert!(matches!(driver.accept_block(&cut, None), AcceptOutcome::Accepted(_)));
+        assert_eq!(head.latest_block_header_number(), Some(2));
+        assert!(index.get(2).is_ok() && blocks.get(&id).is_ok());
     }
 
     #[test]

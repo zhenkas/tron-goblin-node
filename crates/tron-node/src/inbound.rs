@@ -79,7 +79,25 @@ pub struct InboundServer {
     /// accepted peer's inbound frames draw from this pool along with the
     /// outbound dialers, capping total buffered bytes across all peers.
     inbound_budget: Option<InboundByteBudget>,
+    /// Announce every new head to each served peer (`Inventory(BLOCK)`,
+    /// java `AdvService`), woken by the node's applied-block events. Set
+    /// in private-network builds, where nobody else tells a follower that
+    /// a block exists; `None` keeps the java-facing behaviour of serving
+    /// only.
+    head_events: Option<Arc<tron_rpc::PubSubBroker>>,
+    /// Where recently applied blocks came from, so a head is never
+    /// announced back to the peer that gave it to us.
+    tip_sources: Option<Arc<crate::sync::SyncLeadership>>,
+    #[cfg(test)]
+    fetch_log: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
 }
+
+/// After a head event, how often and how long to look again for the new
+/// head in the store (a pipelined commit can land just after the event).
+const HEAD_RECHECK_INTERVAL: Duration = Duration::from_millis(50);
+const HEAD_RECHECKS: u32 = 10;
+/// Distinct block ids remembered per connection as already announced.
+const ANNOUNCED_KEPT: usize = 256;
 
 impl InboundServer {
     #[allow(clippy::too_many_arguments)]
@@ -106,7 +124,35 @@ impl InboundServer {
             max_inbound: max_inbound.max(1),
             inbound: AtomicUsize::new(0),
             inbound_budget: None,
+            head_events: None,
+            tip_sources: None,
+            #[cfg(test)]
+            fetch_log: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Announce new heads to served peers, woken by `head_events`; never
+    /// announce a block to the peer `tip_sources` says it came from.
+    /// Wired by the runtime in private-network builds only.
+    #[cfg_attr(not(feature = "private-network"), allow(dead_code))]
+    pub(crate) fn with_head_announcements(
+        mut self,
+        head_events: Arc<tron_rpc::PubSubBroker>,
+        tip_sources: Arc<crate::sync::SyncLeadership>,
+    ) -> Self {
+        self.head_events = Some(head_events);
+        self.tip_sources = Some(tip_sources);
+        self
+    }
+
+    /// The id of our head block, from the index at the head number (as the
+    /// announcement names it), else the head pointer itself.
+    fn head_block_id(&self) -> BlockId {
+        let head = self.head_number();
+        self.block_index
+            .as_ref()
+            .and_then(|bi| BlockIndexStore::new(bi.clone()).get(head).ok())
+            .unwrap_or_else(|| self.head_id())
     }
 
     /// The p2p network this server answers for (`node.p2p.version`).
@@ -187,6 +233,21 @@ impl InboundServer {
         if let Some(m) = &self.metrics {
             m.set_p2p_inbound_peers(self.inbound.load(Ordering::Relaxed) as i64);
         }
+    }
+}
+
+/// Wait for the next applied-block event. `true` when one came (or some
+/// were missed), `false` once the channel is closed; never resolves without
+/// a receiver.
+async fn next_head_event(
+    rx: &mut Option<tokio::sync::broadcast::Receiver<tron_rpc::pubsub::HeadEvent>>,
+) -> bool {
+    match rx {
+        Some(rx) => !matches!(
+            rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        None => std::future::pending().await,
     }
 }
 
@@ -359,26 +420,70 @@ where
     // to the peer's silent rate-limit drop.
     const TX_FETCH_INTERVAL: Duration = Duration::from_millis(400);
     const TX_FETCH_QUEUE_CAP: usize = 1000;
+    // Ids a fetch asks for, and transactions one `Trxs` answer may hand in:
+    // java `NetConstants.MAX_TRX_FETCH_PER_PEER` (1000) — its fetch packs up
+    // to that many per peer, and `TransactionsMessage` refuses more. The
+    // outbound driver's fetch (`drain_tx_fetch_requests`) packs as many.
+    const TX_FETCH_BATCH: usize = 1000;
     let mut tx_fetch_queue = std::collections::VecDeque::<[u8; 32]>::new();
     let mut tx_fetch_queued = std::collections::HashSet::<[u8; 32]>::new();
     let mut last_tx_fetch: Option<Instant> = None;
-    #[cfg(feature="devnet-fast")]
-    let mut announced_head=server.head_number();
+    // Head announcements: every new head goes to this peer as
+    // `Inventory(BLOCK)` (java `AdvService`), so it can fetch the block at
+    // once instead of polling for it. Woken by the node's applied-block
+    // events; the devnet-fast build keeps its own 100 ms look.
+    let announce = server.head_events.is_some() || cfg!(feature = "devnet-fast");
+    let mut head_rx = server.head_events.as_ref().map(|b| b.subscribe_heads());
+    // The peer as our drivers name it (its advertised host:port), to tell
+    // whether a block came from it.
+    let peer_key = conn
+        .peer_hello()
+        .and_then(|h| h.from.as_ref())
+        .map(|f| format!("{}:{}", String::from_utf8_lossy(&f.address), f.port));
+    // The head last looked at (the Hello told the peer about the first),
+    // the head last announced, and the ids already announced here.
+    let mut considered_head = hello_head_num;
+    let mut announced_head = hello_head_num;
+    let mut announced_ids = std::collections::HashSet::<[u8; 32]>::new();
+    let mut announced_order = std::collections::VecDeque::<[u8; 32]>::new();
+    let mut head_rechecks: u32 = 0;
     loop {
-        #[cfg(feature="devnet-fast")]
-        {
-            let head=server.head_number();
-            if head!=announced_head {
-                if let Some(index)=server.block_index.as_ref() {
-                    if let Ok(id)=BlockIndexStore::new(index.clone()).get(head) {
-                        conn.send_frame(Frame {ty:MessageType::Inventory,
-                            payload:Bytes::from(tron_proto::Inventory {
-                                r#type:tron_proto::inventory::InventoryType::Block as i32,
-                                ids:vec![id.as_bytes().to_vec()],
-                            }.encode_to_vec())}).await.map_err(|e|format!("private head announcement: {e}"))?;
-                        announced_head=head;
+        if announce {
+            let head = server.head_number();
+            if head != considered_head {
+                considered_head = head;
+                head_rechecks = 0;
+                let id = server.head_block_id();
+                let from_this_peer = match (&server.tip_sources, &peer_key) {
+                    (Some(sources), Some(key)) => {
+                        sources.tip_source(id.as_bytes()).as_deref() == Some(key.as_str())
                     }
+                    _ => false,
+                };
+                if !from_this_peer && announced_ids.insert(*id.as_bytes()) {
+                    announced_order.push_back(*id.as_bytes());
+                    if announced_order.len() > ANNOUNCED_KEPT {
+                        if let Some(old) = announced_order.pop_front() {
+                            announced_ids.remove(&old);
+                        }
+                    }
+                    conn.send_frame(Frame {
+                        ty: MessageType::Inventory,
+                        payload: Bytes::from(
+                            tron_proto::Inventory {
+                                r#type: tron_proto::inventory::InventoryType::Block as i32,
+                                ids: vec![id.as_bytes().to_vec()],
+                            }
+                            .encode_to_vec(),
+                        ),
+                    })
+                    .await
+                    .map_err(|e| format!("head announcement: {e}"))?;
+                    announced_head = head;
+                    debug!(%peer_addr, head, "announced new head");
                 }
+            } else if head_rechecks > 0 {
+                head_rechecks -= 1;
             }
         }
 
@@ -386,7 +491,7 @@ where
             && last_tx_fetch.map_or(true, |t| t.elapsed() >= TX_FETCH_INTERVAL)
         {
             let mut ids = Vec::new();
-            while ids.len() < 100 {
+            while ids.len() < TX_FETCH_BATCH {
                 let Some(id) = tx_fetch_queue.pop_front() else { break; };
                 tx_fetch_queued.remove(&id);
                 if server.mempool.as_ref().map_or(false, |mp| mp.get(&id).is_some()) {
@@ -435,7 +540,23 @@ where
                 |t| TX_FETCH_INTERVAL.saturating_sub(t.elapsed()));
             read_timeout = read_timeout.min(remaining);
         }
-        let frame = match tokio::time::timeout(read_timeout, conn.next_frame()).await {
+        if head_rechecks > 0 {
+            read_timeout = read_timeout.min(HEAD_RECHECK_INTERVAL);
+        }
+        // A head event wakes the loop to announce (reading a frame is
+        // cancel-safe: the codec keeps a partly read frame buffered).
+        let read = tokio::select! {
+            r = tokio::time::timeout(read_timeout, conn.next_frame()) => r,
+            open = next_head_event(&mut head_rx) => {
+                if open {
+                    head_rechecks = HEAD_RECHECKS;
+                } else {
+                    head_rx = None;
+                }
+                continue;
+            }
+        };
+        let frame = match read {
             Ok(Ok(Some(f))) => f,
             Ok(Ok(None)) => {
                 debug!(%peer_addr, "inbound peer closed connection");
@@ -503,12 +624,13 @@ where
                 // arise when we cannot serve up to that head — an index gap,
                 // or a reorg that lowered it — so close and let the peer
                 // reconnect to a fresh Hello rather than send it.
-                #[cfg(not(feature = "devnet-fast"))]
-                let announced_head_num = hello_head_num;
                 // A head announced after the Hello counts too, less the one
                 // block java allows an announcement to run ahead.
-                #[cfg(feature = "devnet-fast")]
-                let announced_head_num = hello_head_num.max(announced_head - 1);
+                let announced_head_num = if announce {
+                    hello_head_num.max(announced_head - 1)
+                } else {
+                    hello_head_num
+                };
                 if chain_inventory_ends_below_announced_head(&ids, remain, announced_head_num) {
                     debug!(%peer_addr, announced_head_num,
                         last = ids.last().map(|l| l.num()),
@@ -550,13 +672,20 @@ where
             MessageType::Trxs => {
                 if let (Some(mp),Ok(batch))=(server.mempool.as_ref(),
                     tron_proto::Transactions::decode(frame.payload.as_ref())) {
-                    for tx in batch.transactions.into_iter().take(100) {
+                    for tx in batch.transactions.into_iter().take(TX_FETCH_BATCH) {
                         let outcome=mp.submit(&tx.encode_to_vec());
                         debug!(?outcome, "inbound transaction admission");
                     }
                 }
             }
             MessageType::FetchInvData => {
+                #[cfg(test)]
+                if let Ok(inv) = tron_proto::Inventory::decode(frame.payload.as_ref()) {
+                    let mut log = server.fetch_log.lock().unwrap();
+                    for id in inv.ids {
+                        log.push((peer_addr.to_string(), id));
+                    }
+                }
                 // The peer asks for the actual block (or tx) bodies. Served from
                 // the BlockStore / mempool, shared with the outbound path.
                 serve_tx_fetch_inv_data(
@@ -1012,6 +1141,37 @@ mod tests {
         let _ = server_task.await;
     }
 
+    /// A block being applied is indexed before the head moves to it. A
+    /// locator naming it, with an earlier block we share, is answered from
+    /// that block up to our head and the connection stays: a second
+    /// request on it is answered too.
+    #[tokio::test]
+    async fn inbound_locator_naming_a_block_being_applied_is_answered() {
+        // Index holds HEAD+1, the head pointer still says HEAD.
+        let server = test_server_holding(1..=HEAD + 1);
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let srv = server.clone();
+        let server_task =
+            tokio::spawn(async move { serve_inbound_peer(&srv, server_io, "applying-peer").await });
+        let mut conn = PeerConnection::new(client_io);
+        client_handshake(&mut conn).await;
+        let wait = Duration::from_secs(5);
+        let locator = vec![block_id(3), block_id(HEAD - 1), block_id(HEAD + 1)];
+        tron_net::sync::send_sync_request(&mut conn, &locator).await.expect("send sync request");
+        let inv = tokio::time::timeout(wait, tron_net::sync::recv_chain_inventory(&mut conn))
+            .await.expect("an answer within 5 s").expect("a chain inventory");
+        let nums: Vec<i64> = inv.ids.iter().map(|b| b.number).collect();
+        assert_eq!(nums, vec![HEAD - 1, HEAD], "from the shared block at or below our head to it");
+        assert_eq!(inv.remain_num, 0);
+        // Still connected: the next request on this connection is answered.
+        tron_net::sync::send_sync_request(&mut conn, &[block_id(HEAD)]).await.expect("send again");
+        let inv = tokio::time::timeout(wait, tron_net::sync::recv_chain_inventory(&mut conn))
+            .await.expect("an answer within 5 s").expect("a chain inventory");
+        assert_eq!(inv.ids.iter().map(|b| b.number).collect::<Vec<_>>(), vec![HEAD]);
+        drop(conn);
+        let _ = server_task.await;
+    }
+
     /// A SyncBlockChain we cannot decode gets no reply, and the peer waits
     /// for one until its own timeout (java `PeerStatusCheck`, TIME_OUT). It
     /// is answered with a disconnect, never dropped silently.
@@ -1096,4 +1256,489 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    /// A transfer signed by key `n` of its own (so no sender cap is met),
+    /// with `memo` bytes of note to give it weight; its bytes and txid.
+    fn weighted_transfer(n: u16, memo: usize) -> (Vec<u8>, [u8; 32]) {
+        use tron_proto::transaction::{contract::ContractType, Contract, Raw};
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let transfer = tron_proto::TransferContract {
+            owner_address: [&[0x41u8][..], &[n as u8; 20][..]].concat(),
+            to_address: [&[0x41u8][..], &[0xee; 20][..]].concat(),
+            amount: 1 + n as i64,
+        };
+        let mut tx = tron_proto::Transaction {
+            raw_data: Some(Raw {
+                contract: vec![Contract {
+                    r#type: ContractType::TransferContract as i32,
+                    parameter: Some(prost_types::Any {
+                        type_url: "type.googleapis.com/protocol.TransferContract".into(),
+                        value: transfer.encode_to_vec(),
+                    }),
+                    ..Default::default()
+                }],
+                data: vec![0x6d; memo],
+                expiration: now_ms + 60_000,
+                timestamp: now_ms,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut key = [0u8; 32];
+        key[0] = 0x20;
+        key[30..].copy_from_slice(&(n + 1).to_be_bytes());
+        tron_types::sign_transaction(&mut tx, &key).unwrap();
+        let raw = tx.encode_to_vec();
+        let id = tron_types::tx_id_from_tx_bytes(&raw).unwrap();
+        (raw, id)
+    }
+
+    fn trx_inventory(ty: MessageType, ids: Vec<Vec<u8>>) -> Frame {
+        Frame {
+            ty,
+            payload: Bytes::from(tron_proto::Inventory {
+                r#type: tron_proto::inventory::InventoryType::Trx as i32, ids,
+            }.encode_to_vec()),
+        }
+    }
+
+    /// A burst of 1000 advertised transactions is asked for in one fetch
+    /// (java `MAX_TRX_FETCH_PER_PEER`), not ten paced 400 ms apart; the
+    /// next advertisement in a fetch of its own, nothing of either lost.
+    #[tokio::test]
+    async fn a_thousand_advertised_transactions_are_fetched_in_one_request() {
+        let mut server = Arc::try_unwrap(test_server()).ok().unwrap();
+        server.mempool = Some(TxMempool::new_arc(Default::default()));
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(async move {
+            serve_inbound_peer(&server, server_io, "tx-thousand-peer").await
+        });
+        let mut conn = PeerConnection::new(client_io);
+        drive_client(&mut conn).await;
+        let id = |k: u32| [&k.to_be_bytes()[..], &[0x5a; 28][..]].concat();
+        let first: Vec<Vec<u8>> = (0..1000).map(id).collect();
+        conn.send_frame(trx_inventory(MessageType::Inventory, first.clone())).await.unwrap();
+        let fetch = tokio::time::timeout(Duration::from_secs(2), conn.next_frame())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(fetch.ty, MessageType::FetchInvData);
+        assert_eq!(tron_proto::Inventory::decode(fetch.payload).unwrap().ids, first);
+        let next: Vec<Vec<u8>> = (1000..1500).map(id).collect();
+        conn.send_frame(trx_inventory(MessageType::Inventory, next.clone())).await.unwrap();
+        let fetch = tokio::time::timeout(Duration::from_secs(2), conn.next_frame())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(fetch.ty, MessageType::FetchInvData);
+        assert_eq!(tron_proto::Inventory::decode(fetch.payload).unwrap().ids, next);
+        drop(conn);
+        task.await.unwrap().unwrap();
+    }
+
+    /// Both ends of a fetch of 1000: the serving side answers it in `Trxs`
+    /// batches split by bytes (java `FetchInvDataMsgHandler.MAX_SIZE`,
+    /// 1 MB), each transaction once; the asking side admits every
+    /// transaction of every batch — none of a batch past its first 100
+    /// left out. Checked by txid.
+    #[tokio::test]
+    async fn a_fetch_of_a_thousand_split_by_bytes_is_admitted_whole() {
+        let source = TxMempool::new(Default::default());
+        let mut asked = Vec::new();
+        for n in 0..1000u16 {
+            let (raw, id) = weighted_transfer(n, 1500);
+            assert_eq!(source.submit(&raw).unwrap(), id);
+            asked.push(id);
+        }
+        let (us_io, peer_io) = tokio::io::duplex(8 << 20);
+        let mut us = PeerConnection::new(us_io);
+        let mut peer = PeerConnection::new(peer_io);
+        let fetch = trx_inventory(MessageType::FetchInvData, asked.iter().map(|i| i.to_vec()).collect());
+        crate::sync::serve_tx_fetch_inv_data(&mut us, fetch.payload, Some(&source), None, "asking-peer")
+            .await.unwrap();
+        drop(us);
+        let mut batches = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), peer.next_frame())
+            .await.unwrap().unwrap()
+        {
+            assert_eq!(frame.ty, MessageType::Trxs);
+            batches.push(frame);
+        }
+        assert!(batches.len() >= 2, "1000 transactions of ~1.6 kB are more than one 1 MB batch");
+        let mut served = Vec::new();
+        for b in &batches {
+            let txs = tron_proto::Transactions::decode(b.payload.as_ref()).unwrap().transactions;
+            // The batch closes once its transactions pass 1 MB: at most 1 MB
+            // and the one that passed it (field framing not counted).
+            let largest = txs.iter().map(|t| t.encoded_len()).max().unwrap();
+            let carried: usize = txs.iter().map(|t| t.encoded_len()).sum();
+            assert!(carried <= 1_000_000 + largest, "a batch carrying {carried} bytes");
+            assert!(b.payload.len() < 5 << 20, "a batch of {} bytes", b.payload.len());
+            served.extend(txs.iter().map(|t| tron_types::tx_id_from_tx_bytes(&t.encode_to_vec()).unwrap()));
+        }
+        assert_eq!(served, asked, "every asked transaction served once, in order");
+        assert!(batches.iter().any(|b| tron_proto::Transactions::decode(b.payload.as_ref())
+            .unwrap().transactions.len() > 100), "a batch over 100 transactions");
+
+        let mut server = Arc::try_unwrap(test_server()).ok().unwrap();
+        let mempool = TxMempool::new_arc(Default::default());
+        server.mempool = Some(mempool.clone());
+        let (client_io, server_io) = tokio::io::duplex(8 << 20);
+        let task = tokio::spawn(async move {
+            serve_inbound_peer(&server, server_io, "tx-batches-peer").await
+        });
+        let mut conn = PeerConnection::new(client_io);
+        drive_client(&mut conn).await;
+        for b in batches {
+            conn.send_frame(b).await.unwrap();
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while asked.iter().any(|id| mempool.get(id).is_none()) {
+            assert!(tokio::time::Instant::now() < until, "admitted {} of 1000",
+                asked.iter().filter(|id| mempool.get(id).is_some()).count());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(conn);
+        task.await.unwrap().unwrap();
+    }
+
+    // ---- head announcements (private-network builds) ----
+
+    type Events = Arc<tron_rpc::PubSubBroker>;
+    type Sources = Arc<crate::sync::SyncLeadership>;
+
+    fn announcing(server: InboundServer) -> (Arc<InboundServer>, Events, Sources) {
+        let events = tron_rpc::PubSubBroker::new_arc();
+        let sources = Arc::new(crate::sync::SyncLeadership::new());
+        let server = server.with_head_announcements(events.clone(), sources.clone());
+        (Arc::new(server), events, sources)
+    }
+
+    /// Store `block` as the server's new head, as an applied block does.
+    fn give(server: &InboundServer, block: &Block) -> BlockId {
+        let id = tron_types::block_id_from_block(block).unwrap();
+        BlockStore::new(server.blocks.clone()).put(&id, block).unwrap();
+        BlockIndexStore::new(server.block_index.as_ref().unwrap().clone()).put(&id).unwrap();
+        let dp = DynamicPropertiesStore::new(server.dyn_props.clone());
+        dp.save_latest_block_header_number(id.num() as i64);
+        dp.save_latest_block_header_hash(id.as_bytes());
+        id
+    }
+
+    fn head_event(block: &Block) -> tron_rpc::pubsub::HeadEvent {
+        let id = tron_types::block_id_from_block(block).unwrap();
+        tron_rpc::pubsub::head_event_from_block(block, id.as_bytes())
+    }
+
+    /// The next block announcement within `wait`, skipping other frames.
+    async fn next_announcement<S>(
+        conn: &mut PeerConnection<S>,
+        wait: Duration,
+    ) -> Option<tron_proto::Inventory>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            let frame = match tokio::time::timeout_at(until, conn.next_frame()).await {
+                Ok(Ok(Some(f))) => f,
+                _ => return None,
+            };
+            if frame.ty == MessageType::Inventory {
+                return Some(tron_proto::Inventory::decode(frame.payload).unwrap());
+            }
+        }
+    }
+
+    /// A served peer hears of every new head as soon as it is applied — the
+    /// applied-block event wakes the connection, no poll — but never of a
+    /// block that came from that very peer. An event that arrives before
+    /// the store shows the block (a pipelined commit) is still honoured.
+    #[tokio::test]
+    async fn a_new_head_is_announced_at_once_but_never_to_the_peer_it_came_from() {
+        let (server, events, sources) = announcing(Arc::try_unwrap(test_server()).ok().unwrap());
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { serve_inbound_peer(&srv, server_io, "announce-peer").await });
+        let mut conn = PeerConnection::new(client_io);
+        client_handshake(&mut conn).await;
+
+        // Block HEAD+1 came from this peer (its advertised 127.0.0.1:18888).
+        let b1 = mk_block(HEAD + 1);
+        let id1 = tron_types::block_id_from_block(&b1).unwrap();
+        sources.note_tip_source(*id1.as_bytes(), "127.0.0.1:18888");
+        give(&server, &b1);
+        events.publish_head(head_event(&b1));
+        assert!(
+            next_announcement(&mut conn, Duration::from_millis(300)).await.is_none(),
+            "a block must not be announced back to the peer it came from"
+        );
+
+        // Any other new head goes out at once.
+        let mut b2 = mk_block(HEAD + 2);
+        b2.block_header.as_mut().unwrap().raw_data.as_mut().unwrap().parent_hash =
+            id1.as_bytes().to_vec();
+        let asked = Instant::now();
+        let id2 = give(&server, &b2);
+        events.publish_head(head_event(&b2));
+        let inv = next_announcement(&mut conn, Duration::from_secs(2))
+            .await
+            .expect("the new head is announced");
+        assert!(asked.elapsed() < Duration::from_millis(500), "took {:?}", asked.elapsed());
+        assert_eq!(inv.r#type, tron_proto::inventory::InventoryType::Block as i32);
+        assert_eq!(inv.ids, vec![id2.as_bytes().to_vec()]);
+
+        // Event first, block in the store a little later.
+        let b3 = mk_block(HEAD + 3);
+        events.publish_head(head_event(&b3));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let id3 = give(&server, &b3);
+        let inv = next_announcement(&mut conn, Duration::from_secs(2))
+            .await
+            .expect("a head committed just after its event is announced");
+        assert_eq!(inv.ids, vec![id3.as_bytes().to_vec()]);
+
+        drop(conn);
+        let _ = task.await;
+    }
+
+    /// Without head announcements (every non-private build) the server
+    /// keeps the java-facing behaviour: it serves and announces nothing.
+    #[cfg(not(feature = "devnet-fast"))]
+    #[tokio::test]
+    async fn a_server_without_head_announcements_announces_nothing() {
+        let server = test_server();
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { serve_inbound_peer(&srv, server_io, "quiet-peer").await });
+        let mut conn = PeerConnection::new(client_io);
+        client_handshake(&mut conn).await;
+        give(&server, &mk_block(HEAD + 1));
+        assert!(next_announcement(&mut conn, Duration::from_millis(500)).await.is_none());
+        drop(conn);
+        let _ = task.await;
+    }
+
+    mod at_tip {
+        //! Three nodes in one process: a producer P, and a follower A whose
+        //! leader is the other follower B. B learns of each block only
+        //! some time after P. A must take every new block from P — the
+        //! first connection to announce it — within about one round trip,
+        //! not from its leader B, and then make P its leader.
+
+        use super::*;
+        use crate::sync::{SyncConfig, SyncDriver, SyncLeadership};
+        use hex_literal::hex;
+        use tron_executor::StateBackends;
+
+        const ALICE: [u8; 21] = hex!("412e988a386a799f506693793c6a5af6b54dfaabfb");
+        const ALICE_PRIV: [u8; 32] =
+            hex!("1234567890123456789012345678901234567890123456789012345678901234");
+        /// How long after P the other follower B has each block.
+        const B_LAG: Duration = Duration::from_millis(1500);
+        const BLOCK_INTERVAL: Duration = Duration::from_millis(2000);
+
+        fn mem() -> Arc<dyn KvBackend> {
+            Arc::new(MemBackend::new())
+        }
+
+        fn mem_state() -> StateBackends {
+            StateBackends {
+                accounts: mem(),
+                witnesses: mem(),
+                votes: mem(),
+                delegation: mem(),
+                delegated_resources: mem(),
+                delegated_resource_account_index: None,
+                dyn_props: mem(),
+                proposals: mem(),
+                name_index: mem(),
+                id_index: mem(),
+                asset_v1: mem(),
+                asset_v2: mem(),
+                contracts: mem(),
+                abi: mem(),
+                exchange_v1: mem(),
+                exchange_v2: mem(),
+                market_orders: mem(),
+                market_account: mem(),
+                nullifiers: mem(),
+                merkle_trees: None,
+                code: Some(mem()),
+                storage_row: Some(mem()),
+                contract_state: Some(mem()),
+                block_index: Some(mem()),
+                witness_schedule: Some(mem()),
+                reward_vi: None,
+                account_asset: None,
+            }
+        }
+
+        /// A chain of `n` signed blocks ending a little before now.
+        fn chain(n: i64) -> Vec<Block> {
+            let start = now_ms() - 60_000;
+            let mut parent = [0u8; 32];
+            (1..=n)
+                .map(|num| {
+                    let mut block = Block {
+                        transactions: Vec::new(),
+                        block_header: Some(BlockHeader {
+                            raw_data: Some(BlockHeaderRaw {
+                                timestamp: start + num * 3000,
+                                tx_trie_root: tron_types::calc_tx_trie_root(&[])
+                                    .map(|h| h.to_vec())
+                                    .unwrap_or_default(),
+                                parent_hash: parent.to_vec(),
+                                number: num,
+                                witness_id: 0,
+                                witness_address: ALICE.to_vec(),
+                                version: 28,
+                                account_state_root: Vec::new(),
+                            }),
+                            witness_signature: Vec::new(),
+                            pq_auth_sig: None,
+                        }),
+                    };
+                    tron_types::sign_block(&mut block, &ALICE_PRIV).unwrap();
+                    parent = *tron_types::block_id_from_block(&block).unwrap().as_bytes();
+                    block
+                })
+                .collect()
+        }
+
+        /// A serving node holding `blocks`, announcing its heads, on a
+        /// loopback port. Returns the server, its events and its peer key.
+        async fn serving_node(
+            blocks: &[Block],
+            shutdown: &tokio::sync::broadcast::Sender<()>,
+        ) -> (Arc<InboundServer>, Events, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = InboundServer::new(
+                Some(mem()),
+                mem(),
+                mem(),
+                None,
+                genesis_block_id(&mainnet_inputs()),
+                port as i32,
+                None,
+                8,
+            );
+            for b in blocks {
+                give(&server, b);
+            }
+            let (server, events, _) = announcing(server);
+            tokio::spawn(accept_loop(server.clone(), listener, shutdown.subscribe()));
+            (server, events, format!("127.0.0.1:{port}"))
+        }
+
+        fn config(peer: &str, blocks: Arc<dyn KvBackend>) -> SyncConfig {
+            SyncConfig {
+                peers: vec![peer.to_string()],
+                max_blocks: None,
+                // Re-poll a caught-up peer every 1 s, like the stand.
+                tail_interval: Duration::from_millis(250),
+                initial_backoff: Duration::from_millis(100),
+                blocks_backend: blocks,
+                progress_log_interval: 0,
+                advertise_port: 18_888,
+                tip_test: false,
+                p2p_rate_limits: Default::default(),
+                fetch_block_timeout: Duration::from_millis(200),
+                fetch_inflight_per_peer: 16,
+                peer_is_fast_forward: false,
+                follow_tip: false,
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_takes_each_new_block_from_the_first_node_to_announce_it() {
+            let blocks = chain(8);
+            let (shutdown, _keep) = tokio::sync::broadcast::channel::<()>(4);
+            let (p, p_events, p_key) = serving_node(&blocks[..3], &shutdown).await;
+            let (b, b_events, b_key) = serving_node(&blocks[..3], &shutdown).await;
+
+            // Follower A: blocks 1..=3 applied, B leading, a driver per peer.
+            let state = mem_state();
+            let a_blocks = mem();
+            let khaos = Arc::new(tron_consensus::KhaosDb::new());
+            let leadership = Arc::new(SyncLeadership::new());
+            let mut seed = SyncDriver::new(state.clone(), config("", a_blocks.clone()))
+                .with_shared_khaos(khaos.clone())
+                .with_leadership(leadership.clone());
+            for block in &blocks[..3] {
+                assert!(matches!(
+                    seed.accept_block_synced(block, None),
+                    crate::AcceptOutcome::Accepted(_)
+                ));
+            }
+            assert!(leadership.claim_or_check(&b_key, Duration::from_secs(30), true));
+            let mut drivers = Vec::new();
+            for key in [&p_key, &b_key] {
+                let mut driver = SyncDriver::new(state.clone(), config(key, a_blocks.clone()))
+                    .with_shared_khaos(khaos.clone())
+                    .with_leadership(leadership.clone())
+                    .with_first_advert_fetch();
+                let rx = shutdown.subscribe();
+                drivers.push(tokio::spawn(async move { driver.run(rx).await }));
+            }
+            let connected = Instant::now();
+            while p.inbound.load(Ordering::Relaxed) == 0 || b.inbound.load(Ordering::Relaxed) == 0 {
+                assert!(connected.elapsed() < Duration::from_secs(5), "drivers never connected");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(leadership.leader().as_deref(), Some(b_key.as_str()), "B leads at first");
+
+            let head = || {
+                DynamicPropertiesStore::new(state.dyn_props.clone())
+                    .latest_block_header_number()
+                    .unwrap_or(0)
+            };
+            let mut took = Vec::new();
+            for block in &blocks[3..] {
+                let num = block.block_header.as_ref().unwrap().raw_data.as_ref().unwrap().number;
+                let produced = Instant::now();
+                give(&p, block);
+                p_events.publish_head(head_event(block));
+                while head() < num {
+                    assert!(produced.elapsed() < B_LAG, "block {num} did not come from P in time");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                took.push(produced.elapsed());
+                tokio::time::sleep(B_LAG.saturating_sub(produced.elapsed())).await;
+                give(&b, block);
+                b_events.publish_head(head_event(block));
+                tokio::time::sleep(BLOCK_INTERVAL.saturating_sub(produced.elapsed())).await;
+            }
+            eprintln!("A took each new block from P after {took:?}");
+            assert!(
+                took.iter().all(|t| *t < Duration::from_millis(1000)),
+                "a block took {took:?}"
+            );
+            assert_eq!(
+                leadership.leader().as_deref(),
+                Some(p_key.as_str()),
+                "the peer that keeps bringing the next block first leads"
+            );
+
+            // Each new block was asked of P once and of B never; no id was
+            // ever asked twice on one connection.
+            let new_ids: Vec<Vec<u8>> = blocks[3..]
+                .iter()
+                .map(|b| tron_types::block_id_from_block(b).unwrap().as_bytes().to_vec())
+                .collect();
+            let p_log = p.fetch_log.lock().unwrap().clone();
+            let b_log = b.fetch_log.lock().unwrap().clone();
+            for id in &new_ids {
+                assert_eq!(p_log.iter().filter(|(_, i)| i == id).count(), 1, "asked of P once");
+                assert!(!b_log.iter().any(|(_, i)| i == id), "never asked of B");
+            }
+            for log in [&p_log, &b_log] {
+                let mut seen = std::collections::HashSet::new();
+                assert!(log.iter().all(|entry| seen.insert(entry.clone())), "an id asked twice on one connection");
+            }
+
+            let _ = shutdown.send(());
+            for d in drivers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), d).await;
+            }
+        }
+    }
 }

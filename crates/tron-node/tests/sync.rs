@@ -1479,12 +1479,25 @@ fn concurrent_reorg_takeover_is_single_applier_exactly_once() {
         });
 
         // Neither driver may report a corruption (a MissingUndoRecord rollback
-        // fault surfaces as RejectedExecution). Both must end Accepted(f4).
+        // fault surfaces as RejectedExecution). Both must end Accepted(f4) —
+        // except that the private-network build dedups a block already on the
+        // canonical chain up front, so there the second applier reports
+        // AlreadyKnown(f4). Either way exactly one applier must be Accepted.
+        let mut accepted = 0;
         for (who, o) in [("A", &oa), ("B", &ob)] {
             match o {
-                AcceptOutcome::Accepted(id) => assert_eq!(*id, f4id, "iter {iter}: {who} head=f4"),
+                AcceptOutcome::Accepted(id) => {
+                    assert_eq!(*id, f4id, "iter {iter}: {who} head=f4");
+                    accepted += 1;
+                }
+                AcceptOutcome::AlreadyKnown(id) if cfg!(feature = "private-network") => {
+                    assert_eq!(*id, f4id, "iter {iter}: {who} knows f4")
+                }
                 other => panic!("iter {iter}: {who} did not cleanly converge: {other:?}"),
             }
+        }
+        if cfg!(feature = "private-network") {
+            assert_eq!(accepted, 1, "iter {iter}: exactly one applier applies f4");
         }
 
         // Reload the state to read the committed head/index (both drivers wrote

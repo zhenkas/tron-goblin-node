@@ -69,6 +69,9 @@ pub enum RefBlockError {
         expected: [u8; 8],
         actual: Vec<u8>,
     },
+    /// The block index could not be read: nothing is known of the
+    /// transaction's reference, only of the store.
+    Store(String),
 }
 
 impl std::fmt::Display for RefBlockError {
@@ -90,6 +93,7 @@ impl std::fmt::Display for RefBlockError {
                 "ref_block_hash mismatch at block {block_num}: expected {expected:02x?}, \
                  got {actual:02x?}"
             ),
+            Self::Store(e) => write!(f, "block index unreadable: {e}"),
         }
     }
 }
@@ -155,11 +159,11 @@ pub fn validate_ref_block(
     }
 
     let bi_store = BlockIndexStore::new(block_index.clone());
-    let block_id = bi_store.get(candidate).map_err(|_| {
-        RefBlockError::UnknownReferencedBlock {
-            ref_low16,
-            head_num,
-        }
+    // Only an absent number is a block the chain does not know; any other
+    // error (the backend, a row of the wrong length) is the index failing.
+    let block_id = bi_store.get(candidate).map_err(|e| match e {
+        tron_chainbase::StoreError::NotFound => RefBlockError::UnknownReferencedBlock { ref_low16, head_num },
+        e => RefBlockError::Store(e.to_string()),
     })?;
 
     // `BlockId.bytes[8..16]` — same slice the producer writes (see
@@ -269,6 +273,22 @@ mod tests {
             err,
             RefBlockError::UnknownReferencedBlock { ref_low16: 5, head_num: 100 }
         ));
+    }
+
+    /// A row of the index that is not a block id (31 bytes) is the index
+    /// failing, not a block the chain does not know: no word on the
+    /// reference, so neither a TAPOS refusal at the door nor a candidate
+    /// let go by the producer.
+    #[test]
+    fn a_broken_index_row_is_a_store_error_not_an_unknown_block() {
+        let bi = mem();
+        bi.put(&BlockIndexStore::key_for(1), &[0u8; 31]).unwrap();
+        let raw = raw_with(vec![0, 1], vec![0u8; 8]);
+        let err = validate_ref_block(&raw, 1, &bi).unwrap_err();
+        assert!(matches!(err, RefBlockError::Store(_)), "{err:?}");
+        // The same number absent is an unknown block.
+        let err = validate_ref_block(&raw, 1, &mem()).unwrap_err();
+        assert!(matches!(err, RefBlockError::UnknownReferencedBlock { ref_low16: 1, head_num: 1 }), "{err:?}");
     }
 
     #[test]

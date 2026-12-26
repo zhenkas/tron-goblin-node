@@ -30,7 +30,7 @@ pub mod sim;
 pub mod state;
 
 pub use filters::{FilterKind, FilterRegistry, LogFilter};
-pub use mempool::{InMemoryMempool, Mempool, SubmitOutcome};
+pub use mempool::{InMemoryMempool, Mempool, RefusalCode, SubmitOutcome};
 pub use metrics::Metrics;
 pub use pubsub::{HeadEvent, LogEvent, PubSubBroker, SyncEvent};
 pub mod lite_gate;

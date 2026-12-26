@@ -420,6 +420,18 @@ impl SrRuntime {
         Ok(result)
     }
 
+    /// One attempt as if begun at the monotonic instant `started` with the
+    /// wall clock as it is now: an attempt that waited (for the writer
+    /// fence, say) from `started` on. For tests of the selection share.
+    pub fn try_produce_started_for_test(
+        &self,
+        last_produced_slot: i64,
+        started: std::time::Instant,
+    ) -> Result<Option<ProducedBlockNotice>, SrRuntimeError> {
+        let waited = started.elapsed().as_millis() as i64;
+        self.try_produce_from(last_produced_slot, current_time_ms() - waited, started)
+    }
+
     /// Test-only handle to the mempool.
     pub fn mempool_handle_for_test(&self) -> Arc<tron_mempool::TxMempool> {
         self.mempool.clone()
@@ -488,7 +500,10 @@ impl SrRuntime {
         &self,
         last_produced_slot: i64,
     ) -> Result<Option<ProducedBlockNotice>, SrRuntimeError> {
-        self.try_produce_at(last_produced_slot, current_time_ms())
+        // The wall clock and the monotonic one read together, before any
+        // wait: the producer's share of the slot is counted from here.
+        let started = std::time::Instant::now();
+        self.try_produce_from(last_produced_slot, current_time_ms(), started)
     }
 
     // Deterministic time injection for consensus tests. Production always
@@ -498,6 +513,19 @@ impl SrRuntime {
         &self,
         last_produced_slot: i64,
         now_ms: i64,
+    ) -> Result<Option<ProducedBlockNotice>, SrRuntimeError> {
+        self.try_produce_from(last_produced_slot, now_ms, std::time::Instant::now())
+    }
+
+    /// One attempt at the wall time `now_ms`, read at the monotonic instant
+    /// `started` — both before the writer fence is waited for, so the time
+    /// spent waiting and preparing comes out of the share for selection,
+    /// not on top of it.
+    pub(crate) fn try_produce_from(
+        &self,
+        last_produced_slot: i64,
+        now_ms: i64,
+        started: std::time::Instant,
     ) -> Result<Option<ProducedBlockNotice>, SrRuntimeError> {
         // Private production and ordinary peer drivers mutate one ledger.
         // Share their writer fence across head selection, Khaos update,
@@ -643,21 +671,22 @@ impl SrRuntime {
             MAINTENANCE_SKIP_SLOTS,
         );
 
-        // Drain mempool: pull up to max_txs_per_block tx ids; only
-        // keep ones still in the mempool's pending map (race-safe).
-        //
-        // The count cap is ours; the BYTE cap is java's and is what the rest of
-        // the network enforces. java `Manager.generateBlock` tracks a running
-        // serialized size against `ChainConstant.BLOCK_SIZE` and skips any
-        // transaction that would overflow it, continuing down the queue so
-        // smaller transactions still get packed. Every java peer drops a block
-        // message larger than `BLOCK_SIZE + 1000` in `BlockMsgHandler` before
-        // validating it, so a block produced past the budget would be orphaned
-        // network-wide however valid it is.
-        let pending_ids = self.mempool.pending_ids();
-        let mut txs = Vec::with_capacity(pending_ids.len().min(self.max_txs_per_block));
-        // java seeds `currentSize` with the header-only block's serialized size.
-        let mut current_size = tron_consensus::producer::assemble_block(
+        // The candidates in the order they came (then by id), each tried in
+        // its turn on the state the block's accepted prefix leaves
+        // (`tron_executor::select_transactions`): a candidate the block would
+        // fail is let go, not packed — every peer would refuse the block
+        // otherwise. The byte cap is java's: `Manager.generateBlock` keeps a
+        // running serialized size against `ChainConstant.BLOCK_SIZE`, seeded
+        // with the header-only block, skipping what would overflow it, and
+        // every java peer drops a block message larger than `BLOCK_SIZE +
+        // 1000`. The count cap is ours. Half the slot is the producer's to
+        // look (java `blockProducedTimeOut` 50 %): what it did not reach
+        // stays in the pool.
+        let mut pending: Vec<tron_mempool::PendingTx> =
+            self.mempool.pending_ids().iter().filter_map(|id| self.mempool.get(id)).collect();
+        pending.sort_by(|a, b| (a.received_at_ms, a.tx_id).cmp(&(b.received_at_ms, b.tx_id)));
+        let candidates: Vec<tron_proto::Transaction> = pending.iter().map(|p| p.tx.clone()).collect();
+        let empty_block_size = tron_consensus::producer::assemble_block(
             &head_id,
             head_num + 1,
             block_time,
@@ -667,59 +696,55 @@ impl SrRuntime {
         )
         .map(|b| b.encoded_len())
         .unwrap_or(0);
-        // Pool ids of the txs we pack — removal below uses these directly:
-        // the pool keys by the WIRE tx id (original raw_data bytes), which
-        // for a tx that carried unknown fields differs from a re-hash of
-        // the decoded tx we assemble into the block.
-        let mut included_ids: Vec<[u8; 32]> = Vec::new();
-        for id in pending_ids.iter().take(self.max_txs_per_block) {
-            if let Some(p) = self.mempool.get(id) {
-                let pack_size = tron_consensus::tx_pack_size(p.tx.encoded_len());
-                if !tron_consensus::tx_fits_in_block(current_size, pack_size) {
-                    continue;
-                }
-                current_size += pack_size;
-                txs.push(p.tx);
-                included_ids.push(*id);
-            }
-        }
-        let _tx_count = txs.len();
-
-        // Decide whether we need to embed `account_state_root` in the
-        // header. Mainnet has `ALLOW_ACCOUNT_STATE_ROOT == 0`, so the
-        // fast path is `None`. When the flag is on (testnets, future
-        // mainnet upgrade), dry-run-apply the assembled block, compute
-        // the state root, and embed it before signing.
-        let state_root_enabled = dp
-            .get_long(b"ALLOW_ACCOUNT_STATE_ROOT")
-            .unwrap_or(0)
-            == 1;
-        let account_state_root: Option<[u8; 32]> = if state_root_enabled {
-            // Build an UNSIGNED block first so the dry-run apply can run
-            // (verify_witness_signature is skipped on empty sigs). We
-            // use `assemble_block` directly + then re-produce with the
-            // root embedded + sign.
-            let unsigned = tron_consensus::producer::assemble_block(
-                &head_id,
-                head_num + 1,
-                block_time,
-                &identity.witness_address,
-                txs.clone(),
-                BLOCK_VERSION,
-            )
-            .map_err(|e| SrRuntimeError::Produce(format!("{e:?}")))?;
-            let root = tron_executor::dry_run_for_state_root(
-                &self.state,
-                &unsigned,
-                Some(head_id),
-            )
-            .map_err(|e| {
-                SrRuntimeError::Produce(format!("dry-run for state root: {e:?}"))
-            })?;
-            Some(root)
-        } else {
-            None
+        // The share ends 1.5 s after the slot began, counted from the clock
+        // pair taken before the fence; once past, no candidate is begun.
+        let deadline = selection_deadline(block_time, now_ms, started);
+        let limits = tron_executor::SelectionLimits {
+            max_transactions: self.max_txs_per_block,
+            empty_block_size,
+            deadline: Some(deadline),
         };
+        let draft = tron_executor::BlockDraft {
+            parent: head_id,
+            number: head_num + 1,
+            timestamp_ms: block_time,
+            witness_address: identity.witness_address.as_bytes().to_vec(),
+            version: BLOCK_VERSION,
+        };
+        let selection = tron_executor::select_transactions(
+            &self.state,
+            &draft,
+            &candidates,
+            limits,
+            &self.exec_config,
+            &|tx| producer_gate(tx, head_num, self.state.block_index.as_ref()),
+        )
+        .map_err(|e| SrRuntimeError::Produce(format!("selection: {e}")))?;
+        // The parent the trial was made on is still the head: the fence
+        // above covers private production; elsewhere a peer's block applied
+        // meanwhile makes this attempt void, the pool untouched.
+        let head_now = dp
+            .latest_block_header_hash()
+            .map_err(|e| SrRuntimeError::Storage(format!("read head hash: {e}")))?;
+        if head_now.as_ref().map(|h| h.as_slice()) != Some(head_id.as_bytes().as_slice()) {
+            return Err(SrRuntimeError::Produce("the head moved during selection".into()));
+        }
+        debug!(
+            kept = selection.kept.len(),
+            dropped = selection.dropped.len(),
+            left = selection.left.len(),
+            elapsed_ms = selection.elapsed.as_millis() as u64,
+            "block selection"
+        );
+        let txs: Vec<tron_proto::Transaction> = selection.kept.iter().map(|&i| candidates[i].clone()).collect();
+        // Pool ids — the pool keys by the WIRE tx id (original raw_data
+        // bytes), which for a tx that carried unknown fields differs from a
+        // re-hash of the decoded tx assembled into the block.
+        let included_ids: Vec<[u8; 32]> = selection.kept.iter().map(|&i| pending[i].tx_id).collect();
+        let dropped_ids: Vec<[u8; 32]> = selection.dropped.iter().map(|(i, _)| pending[*i].tx_id).collect();
+        // `account_state_root` when `ALLOW_ACCOUNT_STATE_ROOT` is on: the
+        // root of exactly the selected block, from the same trial.
+        let account_state_root = selection.account_state_root;
 
         // Produce + sign (with state root if computed).
         let (block, block_id) = tron_consensus::producer::produce_block_with_state_root(
@@ -777,10 +802,17 @@ impl SrRuntime {
         // legacy path (no coordinator) keeps the `BlockUndoStore`
         // undo-log for reorg support.
         let block_num = head_num + 1;
+        // Serially, as the trial that selected it ran and as the sync
+        // driver applies a block at the tip: Block-STM pays only while
+        // catching up, and a block whose transactions share a key (many
+        // payments to one receiver) re-executes them over and over — 1000
+        // such transfers took 6.3 s in parallel against 30 ms serially,
+        // more than the 3 s slot. The two paths are byte-identical.
+        let exec_config = tron_executor::ExecConfig { parallel_exec: false, ..self.exec_config };
         let exec_report = match &self.snapshot_stack {
             Some(stack) => {
                 let state = &self.state;
-                let exec_config = &self.exec_config;
+                let exec_config = &exec_config;
                 let block_ref = &block;
                 stack
                     .apply_block(block_num, || {
@@ -798,7 +830,7 @@ impl SrRuntime {
                     Some(head_id),
                     &self.undo_store,
                     cp,
-                    &self.exec_config,
+                    &exec_config,
                     None,
                 )
                 .map_err(|e| SrRuntimeError::Execute(format!("{e:?}")))?,
@@ -807,7 +839,7 @@ impl SrRuntime {
                     &block,
                     Some(head_id),
                     &self.undo_store,
-                    &self.exec_config,
+                    &exec_config,
                     None,
                 )
                 .map_err(|e| SrRuntimeError::Execute(format!("{e:?}")))?,
@@ -837,12 +869,24 @@ impl SrRuntime {
             }
         }
 
-        // Remove the txs we just included from the mempool so they
-        // don't get re-broadcast — by the pool ids we drained them under
-        // (the wire tx ids), not a re-hash of the assembled block's
-        // decoded txs.
+        // The block is applied: now what the trial decided holds. The txs it
+        // took leave the pool marked as included, by the pool ids they were
+        // taken under; those it let go leave it unmarked, free to come again
+        // once their conditions hold. Those it did not reach stay.
         for id in &included_ids {
             self.mempool.remove(id);
+        }
+        for id in &dropped_ids {
+            self.mempool.discard_pending(id);
+        }
+        if exec_report.tx_results.len() != selection.results.len()
+            || exec_report
+                .tx_results
+                .iter()
+                .zip(&selection.results)
+                .any(|(applied, tried)| applied.outcome != tried.outcome || applied.receipt.result != tried.receipt.result)
+        {
+            warn!(block_num, "the applied block's results differ from its trial run");
         }
 
         // Publish the newly-produced block to WebSocket
@@ -880,6 +924,46 @@ impl SrRuntime {
             encoded,
         }))
     }
+}
+
+/// The share of a slot the producer has to try candidates: half of it, as
+/// java's default `blockProducedTimeOut` (50 % of the 3 s interval).
+const SELECTION_SHARE_MS: i64 = 1_500;
+
+/// The instant no candidate is begun after: the slot's start plus the
+/// share, on the monotonic clock, from the wall time `now_ms` read at
+/// `started`. Already past when the attempt began after the share.
+fn selection_deadline(block_time: i64, now_ms: i64, started: std::time::Instant) -> std::time::Instant {
+    let left = (block_time + SELECTION_SHARE_MS - now_ms).clamp(0, SELECTION_SHARE_MS);
+    started + Duration::from_millis(left as u64)
+}
+
+/// The producer's own gates of a candidate, which the executor does not
+/// make (java `Manager.processTransaction` / `validateTapos` at
+/// generateBlock): exactly one contract, and a TAPOS reference to a block
+/// of this chain as of the parent. Without a block index there is no
+/// history to check against (tests). Public for the chain in memory
+/// (components/memnode), which makes its blocks by the same rules.
+pub fn producer_gate(
+    tx: &tron_proto::Transaction,
+    parent_number: i64,
+    block_index: Option<&Arc<dyn KvBackend>>,
+) -> tron_executor::Gate {
+    use tron_executor::Gate;
+    let Some(raw) = tx.raw_data.as_ref() else {
+        return Gate::Refuse("transaction has no raw_data".into());
+    };
+    if raw.contract.len() != 1 {
+        return Gate::Refuse(format!("contract size should be exactly 1, actual: {}", raw.contract.len()));
+    }
+    if let Some(index) = block_index {
+        match crate::ref_block::validate_ref_block(raw, parent_number, index) {
+            Ok(()) => {}
+            Err(e @ crate::ref_block::RefBlockError::Store(_)) => return Gate::Fault(format!("ref_block: {e}")),
+            Err(e) => return Gate::Refuse(format!("ref_block: {e}")),
+        }
+    }
+    Gate::Pass
 }
 
 fn current_time_ms() -> i64 {

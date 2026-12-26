@@ -112,8 +112,22 @@ pub enum BandwidthError {
     TooBigCreateAccountTx { size: i64, max: i64 },
     #[error("too big transaction result, the result size is {size} bytes, maxResultSize {max}")]
     TooBigTransactionResult { size: i64, max: i64 },
+    /// The transaction's own contract parameter does not decode (same text
+    /// as the store's decode error it was once reported as).
+    #[error("protobuf decode error: {0}")]
+    Contract(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl BandwidthError {
+    /// A failure of a store read, not of the transaction.
+    pub fn store_failure(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(e) if e.is_store_failure() => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// Bundle of stores the bandwidth path may consult. `asset_v1` and
@@ -309,7 +323,7 @@ fn try_use_asset_account_net(
     // known tag, so the bandwidth charge must too (see
     // `tron_proto::decode_lenient`).
     let transfer = tron_proto::decode_lenient::<TransferAssetContract>(parameter.value.as_slice())
-        .map_err(|e| BandwidthError::Store(StoreError::Decode(e.to_string())))?;
+        .map_err(|e| BandwidthError::Contract(e.to_string()))?;
 
     let asset_name = transfer.asset_name;
     if asset_name.is_empty() {

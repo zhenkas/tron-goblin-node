@@ -58,6 +58,28 @@ impl PeerRegistry {
         self.block_clock_ms.fetch_max(now_ms, Ordering::Relaxed);
     }
 
+    /// The blocks this node produces itself move the clock too, each at
+    /// `now_ms()` when its notice comes; returns once `blocks` is closed.
+    /// java-tron sets `latestSaveBlockTime` in `updateDynamicProperties` for
+    /// every block it applies, its own included, so a producer nobody sends
+    /// blocks to is not isolated. Without this a producer whose only peers
+    /// follow it saw its chain still and cut a follower every minute; the
+    /// transactions on their way over that connection were lost.
+    pub async fn follow_produced_blocks<T: Clone>(
+        &self,
+        mut blocks: tokio::sync::broadcast::Receiver<T>,
+        now_ms: impl Fn() -> u64,
+    ) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match blocks.recv().await {
+                // A lagged receiver still knows blocks were made.
+                Ok(_) | Err(RecvError::Lagged(_)) => self.note_block(now_ms()),
+                Err(RecvError::Closed) => return,
+            }
+        }
+    }
+
     /// Latest [`note_block`](Self::note_block) time; 0 before the first.
     pub fn last_block_ms(&self) -> u64 {
         self.block_clock_ms.load(Ordering::Relaxed)
@@ -188,6 +210,48 @@ mod tests {
         assert_eq!(r2.last_block_ms(), 5_000);
         // No peer needs to be registered for the clock to advance.
         assert!(r1.is_empty());
+    }
+
+    /// A producer whose peers only follow it: its own blocks keep the
+    /// clock moving, so the isolation rule does not cut its followers.
+    #[tokio::test]
+    async fn own_produced_blocks_move_the_clock() {
+        use crate::resilience::{ResilienceConfig, ResiliencePolicy};
+        let r = PeerRegistry::new();
+        r.register("follower", sample("follower"));
+        let (tx, rx) = tokio::sync::broadcast::channel::<u64>(1);
+        let times = std::sync::Mutex::new(vec![100_000u64, 160_000].into_iter());
+        let follow = {
+            let r = r.clone();
+            tokio::spawn(async move { r.follow_produced_blocks(rx, || times.lock().unwrap().next().unwrap_or(0)).await })
+        };
+        // Three notices into a channel of one: the receiver lags, and still
+        // notes that blocks were made.
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        tx.send(3).unwrap();
+        drop(tx);
+        follow.await.unwrap();
+        assert_eq!(r.last_block_ms(), 160_000);
+        let config = ResilienceConfig {
+            max_connections: 30,
+            min_connections: 8,
+            min_active_connections: 1,
+            inactive_threshold: std::time::Duration::from_secs(600),
+            block_not_change_threshold: std::time::Duration::from_secs(60),
+            retention_percent: 0.8,
+            min_broadcast_peer_size: 3,
+        };
+        let peers = r.snapshot();
+        let policy = |now_ms| ResiliencePolicy {
+            config: &config,
+            peers: &peers,
+            now_ms,
+            open_full_tcp_disconnect: false,
+            node_block_recv_ms: r.last_block_ms(),
+        };
+        assert!(policy(163_000).evaluate().is_empty(), "a producing node keeps its follower");
+        assert!(!policy(230_000).evaluate().is_empty(), "a node whose production stopped still breaks out");
     }
 
     #[test]

@@ -237,6 +237,21 @@ impl DynamicPropertiesStore {
         Some(parse_long_permissive(&bytes))
     }
 
+    /// [`Self::get_long`] for a reader that answers a failed read as an
+    /// error of its own instead of panicking (the node's RPC): the backend's
+    /// failure is returned; an absent key is `None`, which proves no value.
+    pub fn try_get_long(&self, key: &[u8]) -> Result<Option<i64>, StoreError> {
+        Ok(self.backend.get(key)?.map(|bytes| parse_long_permissive(&bytes)))
+    }
+    /// The applied head's number, a failed read returned (see [`Self::try_get_long`]).
+    pub fn try_latest_block_header_number(&self) -> Result<Option<i64>, StoreError> {
+        self.try_get_long(keys::LATEST_BLOCK_HEADER_NUMBER)
+    }
+    /// The final block's number, a failed read returned (see [`Self::try_get_long`]).
+    pub fn try_latest_solidified_block_num(&self) -> Result<Option<i64>, StoreError> {
+        self.try_get_long(keys::LATEST_SOLIDIFIED_BLOCK_NUM)
+    }
+
     /// Write a key as 8-byte big-endian signed long.
     pub fn put_long(&self, key: &[u8], value: i64) {
         self.write_or_panic(key, &value.to_be_bytes());

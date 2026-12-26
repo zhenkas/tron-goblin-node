@@ -71,6 +71,15 @@ pub enum ActuatorError {
     Overflow,
     #[error("store error: {0}")]
     Store(String),
+    /// The store itself failed — the backend could not be read or written,
+    /// or a stored row did not decode or had the wrong length
+    /// ([`tron_chainbase::StoreError::is_store_failure`]) — not the
+    /// transaction. Told as
+    /// [`Self::Store`] is; kept apart so a caller that must not take a
+    /// store's failure for the transaction's (block production's trial
+    /// run) can tell them by type.
+    #[error("store error: {0}")]
+    Storage(String),
 
     // --- VoteWitness-specific -------------------------------------------
     #[error("VoteNumber must be more than 0")]
@@ -251,6 +260,10 @@ pub enum ActuatorError {
 
 impl From<tron_chainbase::StoreError> for ActuatorError {
     fn from(e: tron_chainbase::StoreError) -> Self {
-        Self::Store(e.to_string())
+        if e.is_store_failure() {
+            Self::Storage(e.to_string())
+        } else {
+            Self::Store(e.to_string())
+        }
     }
 }

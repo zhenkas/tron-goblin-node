@@ -1279,11 +1279,7 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
             .with_pubsub(pubsub.clone());
         // Producers have a separate apply loop; wallet gateways use a follower.
         if config.witness.is_none() {
-            let read_leadership = leadership.clone();
-            rpc_state = rpc_state.with_committed_read_gate(std::sync::Arc::new(move |read| {
-                let _apply = read_leadership.lock_apply_for_read();
-                read()
-            }));
+            rpc_state = rpc_state.with_committed_read_gate(leadership.committed_read_gate());
         }
         if let Some(a) = &archive_api {
             rpc_state = rpc_state.with_archive(a.clone());
@@ -1434,11 +1430,7 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
             .with_constant_call_timeout_ms(constant_call_timeout_ms);
         // Producers have a separate apply loop; wallet gateways use a follower.
         if config.witness.is_none() {
-            let read_leadership = leadership.clone();
-            http_state = http_state.with_committed_read_gate(std::sync::Arc::new(move |read| {
-                let _apply = read_leadership.lock_apply_for_read();
-                read()
-            }));
+            http_state = http_state.with_committed_read_gate(leadership.committed_read_gate());
         }
         // The /v1 address-history surface reads the embedded index;
         // token-metadata resolution additionally needs the constant-
@@ -1482,6 +1474,8 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
         handles.push(tokio::spawn(async move {
             let app = tron_rpc::http_rest::router_with_limits(http_state, http_limits, http_global);
             let app = tron_rpc::lite_gate::layer(app, lite_gate_for_http);
+            // Bulk reads go through the finished app, gates and limits included.
+            let app = tron_rpc::http_rest::with_bulk(app);
             let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -2168,6 +2162,9 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
                 let server = std::sync::Arc::new(
                     std::sync::Arc::try_unwrap(server).ok().expect("new private inbound server")
                         .with_private_network(private_profile.p2p_network_id)
+                        // Our own nodes are the only ones that can tell a
+                        // follower a block exists: announce every new head.
+                        .with_head_announcements(pubsub.clone(), leadership.clone())
                 );
                 let sd = shutdown.subscribe();
                 handles.push(tokio::spawn(crate::inbound::run_inbound_listener(
@@ -2239,6 +2236,20 @@ async fn run_inner(mut config: NodeConfig, shutdown: ShutdownSignal) -> Result<(
             }));
         }
         let peer_registry = crate::PeerRegistry::new();
+        // A producing node's own blocks move the registry's block clock, as
+        // java's `latestSaveBlockTime`: the isolation rule below must not
+        // cut the followers of a chain this node itself keeps moving.
+        if let Some(produced) = &sr_produced_tx {
+            let reg = peer_registry.clone();
+            let blocks = produced.subscribe();
+            let mut sd = shutdown.subscribe();
+            handles.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = sd.recv() => {}
+                    _ = reg.follow_produced_blocks(blocks, crate::node_statistics::unix_now_ms) => {}
+                }
+            }));
+        }
         let (eviction_tx, _eviction_rx_keep_alive) = tokio::sync::broadcast::channel::<String>(64);
         // Single-active-syncer coordinator shared by every per-peer driver:
         // exactly one leads (requests + applies blocks) while the rest

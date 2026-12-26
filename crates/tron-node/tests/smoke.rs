@@ -1,6 +1,9 @@
 //! Smoke test for the daemon. Spawns a node in-process against a
 //! tempdir, hits its RPC over loopback, then signals shutdown.
 
+// The private-network build refuses to start without a private profile.
+#![cfg(not(feature = "private-network"))]
+
 use std::path::PathBuf;
 use std::time::Duration;
 

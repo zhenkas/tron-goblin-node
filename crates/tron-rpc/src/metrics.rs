@@ -35,9 +35,15 @@ pub struct Metrics {
     sync_blocks_rejected_execution: AtomicU64,
     sync_peer_failures: AtomicU64,
     sync_reconnects: AtomicU64,
-    /// Inbound P2P frames dropped by the per-peer rate limiter (one
-    /// per registered frame type that overran its bucket).
+    /// Inbound P2P frames over the per-peer rate limit (one per registered
+    /// frame type that overran its bucket): dropped, answered late, or
+    /// closing the connection.
     p2p_rate_limited: AtomicU64,
+    /// Of those, the ones let through to handling after a wait for the next
+    /// permit (a request the peer waits on and asks only once). The
+    /// difference, less the connections closed for it, is the frames of
+    /// every type dropped over the limit — not a count of transactions.
+    p2p_rate_delayed: AtomicU64,
     // --- Reorg / fork-tree outcomes (counters) ----------------------------
     blocks_already_known: AtomicU64,
     blocks_side_fork: AtomicU64,
@@ -136,6 +142,7 @@ impl Metrics {
             sync_peer_failures: AtomicU64::new(0),
             sync_reconnects: AtomicU64::new(0),
             p2p_rate_limited: AtomicU64::new(0),
+            p2p_rate_delayed: AtomicU64::new(0),
             blocks_already_known: AtomicU64::new(0),
             blocks_side_fork: AtomicU64::new(0),
             reorgs_required: AtomicU64::new(0),
@@ -244,6 +251,12 @@ impl Metrics {
     }
     pub fn p2p_rate_limited(&self) -> u64 {
         self.p2p_rate_limited.load(Ordering::Relaxed)
+    }
+    pub fn inc_p2p_rate_delayed(&self) {
+        self.p2p_rate_delayed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn p2p_rate_delayed(&self) -> u64 {
+        self.p2p_rate_delayed.load(Ordering::Relaxed)
     }
     pub fn inc_blocks_already_known(&self) {
         self.blocks_already_known.fetch_add(1, Ordering::Relaxed);
@@ -587,8 +600,14 @@ impl Metrics {
         emit_counter(
             &mut out,
             "tron_node_p2p_rate_limited_total",
-            "Inbound P2P frames dropped by the per-peer rate limiter.",
+            "Inbound P2P frames over the per-peer rate limit (dropped, answered late or closing).",
             self.p2p_rate_limited.load(Ordering::Relaxed),
+        );
+        emit_counter(
+            &mut out,
+            "tron_node_p2p_rate_delayed_total",
+            "Inbound P2P frames over the per-peer rate limit let through to handling after waiting for a permit.",
+            self.p2p_rate_delayed.load(Ordering::Relaxed),
         );
 
         // --- Reorg / fork-tree outcomes ---

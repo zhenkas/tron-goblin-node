@@ -22,10 +22,17 @@ use tron_chainbase::{
     VotesStore, WitnessStore,
 };
 use tron_executor::{charge_flat_fee, StateBackends};
-use tron_mempool::{TxValidatorFn, MAXIMUM_TIME_UNTIL_EXPIRATION_MS};
-use tron_proto::{transaction::contract::ContractType, Transaction};
+use tron_mempool::{Admission, Refusal, RefusalCode, TxValidatorFn, MAXIMUM_TIME_UNTIL_EXPIRATION_MS};
+use tron_proto::transaction::contract::ContractType;
 
 use crate::ref_block::validate_ref_block;
+
+/// A flat fee the owner cannot pay is the contract's refusal, as java's; a
+/// store that failed while charging it says nothing of the transaction.
+fn flat_fee_refusal(what: &str, e: &tron_executor::FlatFeeError) -> Refusal {
+    let code = if e.store_failure().is_some() { RefusalCode::Other } else { RefusalCode::ContractValidate };
+    Refusal::new(code, format!("{what}: {e}"))
+}
 
 /// Construct a state-aware mempool validator from the live backends.
 /// The closure clones the necessary `Arc<dyn KvBackend>` handles once;
@@ -60,7 +67,8 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
     let block_index_be: Option<Arc<dyn KvBackend>> = state.block_index.clone();
     let dyn_props_for_ref_block = state.dyn_props.clone();
 
-    Box::new(move |tx: &Transaction| -> Result<(), String> {
+    Box::new(move |admission: &Admission<'_>| -> Result<(), Refusal> {
+        let tx = admission.tx;
         let raw = tx.raw_data.as_ref().ok_or("transaction has no raw_data")?;
         // java-tron `Manager.processTransaction` (Manager.java:1522) rejects any
         // tx whose contract list size is not exactly 1
@@ -71,7 +79,8 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
             return Err(format!(
                 "contract size should be exactly 1, actual: {}",
                 raw.contract.len()
-            ));
+            )
+            .into());
         }
 
         // Head-block-time-relative expiration window, matching java-tron
@@ -90,13 +99,15 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
                 let expiration = raw.expiration;
                 if expiration > 0 {
                     if expiration <= head_time {
-                        return Err(format!(
-                            "expiration {expiration} <= head block time {head_time}"
+                        return Err(Refusal::new(
+                            RefusalCode::Expiration,
+                            format!("expiration {expiration} <= head block time {head_time}"),
                         ));
                     }
                     if expiration > head_time + MAXIMUM_TIME_UNTIL_EXPIRATION_MS {
-                        return Err(format!(
-                            "expiration {expiration} > head block time {head_time} + {MAXIMUM_TIME_UNTIL_EXPIRATION_MS}"
+                        return Err(Refusal::new(
+                            RefusalCode::Expiration,
+                            format!("expiration {expiration} > head block time {head_time} + {MAXIMUM_TIME_UNTIL_EXPIRATION_MS}"),
                         ));
                     }
                 }
@@ -110,8 +121,46 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
         if let Some(bi) = &block_index_be {
             let dp = DynamicPropertiesStore::new(dyn_props_for_ref_block.clone());
             let head_num = dp.latest_block_header_number().unwrap_or(0);
-            if let Err(e) = validate_ref_block(raw, head_num, bi) {
-                return Err(format!("ref_block: {e}"));
+            match validate_ref_block(raw, head_num, bi) {
+                Ok(()) => {}
+                // The index could not be read: no word on the reference.
+                Err(e @ crate::ref_block::RefBlockError::Store(_)) => {
+                    return Err(Refusal::new(RefusalCode::Other, format!("ref_block: {e}")));
+                }
+                Err(e) => return Err(Refusal::new(RefusalCode::Tapos, format!("ref_block: {e}"))),
+            }
+        }
+
+        // The signers the owner's permission lets act, by the executor's own
+        // rules for a transaction it applies (tron-executor, the permission /
+        // multi-sig check before the bandwidth charge): the same accounts and
+        // properties, the same contract and type, the same signers recovered
+        // against the wire id; a shielded transfer has its own proof. java
+        // checks this at the door too (`validateSignature`: SIGERROR).
+        {
+            let contract0 = &raw.contract[0];
+            let ty0 = ContractType::try_from(contract0.r#type)
+                .map_err(|_| format!("unknown contract type {}", contract0.r#type))?;
+            if !matches!(ty0, ContractType::ShieldedTransferContract) {
+                let accounts = AccountStore::new(accounts_be.clone());
+                let dyn_props = DynamicPropertiesStore::new(dyn_props_be.clone());
+                tron_actuator::permission::check_transaction_permission_with_signers(
+                    &accounts,
+                    &dyn_props,
+                    tx,
+                    contract0,
+                    ty0,
+                    &Ok(admission.signers.to_vec()),
+                    admission.tx_id,
+                )
+                .map_err(|e| match e {
+                    // The owner's account could not be read: no word on the
+                    // signature.
+                    tron_actuator::permission::PermissionError::Store(_) => {
+                        Refusal::new(RefusalCode::Other, format!("permission: {e}"))
+                    }
+                    e => Refusal::new(RefusalCode::Signature, format!("permission: {e}")),
+                })?;
             }
         }
 
@@ -143,7 +192,7 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
                 let fee = dyn_props.multi_sign_fee();
                 if fee > 0 {
                     charge_flat_fee(&accounts, &dyn_props, contract0, ty0, fee)
-                        .map_err(|e| format!("multi-sign fee: {e}"))?;
+                        .map_err(|e| flat_fee_refusal("multi-sign fee", &e))?;
                 }
             }
             // `consumeMemoFee` — a tx carrying a memo (`raw.data`) pays it when
@@ -152,7 +201,7 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
                 let fee = dyn_props.memo_fee();
                 if fee > 0 {
                     charge_flat_fee(&accounts, &dyn_props, contract0, ty0, fee)
-                        .map_err(|e| format!("memo fee: {e}"))?;
+                        .map_err(|e| flat_fee_refusal("memo fee", &e))?;
                 }
             }
         }
@@ -224,7 +273,7 @@ pub fn build(state: &StateBackends) -> TxValidatorFn {
             // Re-encode `Any` from prost-types to prost. The actuator
             // takes a `&Any` (prost type); the proto already produces
             // the matching shape.
-            dispatch_validate(&stores, &ctx, ty, parameter).map_err(|e| e.to_string())?;
+            dispatch_validate(&stores, &ctx, ty, parameter).map_err(|e| Refusal::from(e.to_string()))?;
         }
         Ok(())
     })
@@ -238,8 +287,9 @@ mod tests {
     use tron_chainbase::{AccountStore, DynamicPropertiesStore, KvBackend, MemBackend};
     use tron_crypto::address::Address;
     use tron_executor::StateBackends;
+    use tron_mempool::RefusalCode;
     use tron_proto::transaction::{contract::ContractType, Contract, Raw};
-    use tron_proto::{Account, Transaction, TransferContract};
+    use tron_proto::{permission::PermissionType, Account, Key, Permission, Transaction, TransferContract};
 
     fn mem() -> Arc<dyn KvBackend> {
         Arc::new(MemBackend::new())
@@ -278,6 +328,122 @@ mod tests {
             reward_vi: None,
             account_asset: None,
         }
+    }
+
+    /// The validator asked as the pool asks it: the transaction, with the
+    /// signer the pool recovered from its signature.
+    fn check(
+        validate: &tron_mempool::TxValidatorFn,
+        tx: &Transaction,
+        signer: [u8; 21],
+    ) -> Result<(), tron_mempool::Refusal> {
+        check_signed(validate, tx, &[signer])
+    }
+    /// The same with one signature for each signer, in their order.
+    fn check_signed(
+        validate: &tron_mempool::TxValidatorFn,
+        tx: &Transaction,
+        signers: &[[u8; 21]],
+    ) -> Result<(), tron_mempool::Refusal> {
+        let mut tx = tx.clone();
+        // Distinct bytes, as distinct signatures are: before VERSION_4_7_1
+        // (a head time of 0 here) signers are told apart by their bytes.
+        tx.signature = (0..signers.len()).map(|i| vec![i as u8 + 1; 65]).collect();
+        let signers: Vec<Address> = signers.iter().map(|s| Address::from_raw(*s)).collect();
+        validate(&tron_mempool::Admission { tx: &tx, tx_id: &[0u8; 32], signers: &signers })
+    }
+    /// `owner` with `balance`, and `to` existing.
+    fn funded(state: &StateBackends, owner: [u8; 21], to: [u8; 21], balance: i64, permission: Option<Permission>) {
+        let accounts = AccountStore::new(state.accounts.clone());
+        accounts
+            .put(
+                &Address::from_raw(owner),
+                &Account { address: owner.to_vec(), balance, owner_permission: permission, ..Default::default() },
+            )
+            .unwrap();
+        accounts.put(&Address::from_raw(to), &Account { address: to.to_vec(), ..Default::default() }).unwrap();
+    }
+
+    /// A transfer signed by someone the owner never let act is refused at
+    /// the door by its signature (java `validateSignature`), and the owner's
+    /// own signature is admitted.
+    #[test]
+    fn a_signer_the_owner_did_not_let_act_is_refused_by_signature() {
+        let state = fresh_state();
+        let (owner, to, stranger) = (addr(0x11), addr(0x22), addr(0x33));
+        funded(&state, owner, to, 10_000_000, None);
+        let validate = build(&state);
+        let tx = transfer_tx(owner, to, 1_000_000, b"");
+        let refused = check(&validate, &tx, stranger).unwrap_err();
+        assert_eq!(refused.code, RefusalCode::Signature, "{refused}");
+        assert!(refused.reason.contains("permission"), "{refused}");
+        check(&validate, &tx, owner).expect("the owner's own signature");
+    }
+
+    /// Multi-signature: exactly the threshold's weight is admitted, less is
+    /// refused by signature, a signer outside the permission is refused.
+    #[test]
+    fn a_multi_signature_is_admitted_at_its_threshold_and_refused_below_it() {
+        let state = fresh_state();
+        let (owner, to, a, b, c, stranger) = (addr(0x11), addr(0x22), addr(0xa1), addr(0xb2), addr(0xc3), addr(0x33));
+        let permission = Permission {
+            r#type: PermissionType::Owner as i32,
+            id: 0,
+            permission_name: "owner".into(),
+            threshold: 2,
+            parent_id: 0,
+            operations: Vec::new(),
+            keys: [a, b, c].iter().map(|k| Key { address: k.to_vec(), weight: 1 }).collect(),
+        };
+        funded(&state, owner, to, 10_000_000, Some(permission));
+        let validate = build(&state);
+        let tx = transfer_tx(owner, to, 1_000_000, b"");
+        check_signed(&validate, &tx, &[a, b]).expect("two of three: the threshold");
+        check_signed(&validate, &tx, &[c, a]).expect("any two of three");
+        for signers in [vec![a], vec![owner], vec![a, stranger]] {
+            let refused = check_signed(&validate, &tx, &signers).unwrap_err();
+            assert_eq!(refused.code, RefusalCode::Signature, "{signers:?}: {refused}");
+        }
+    }
+
+    /// Each refusal of the validator is told by its code: expired by the
+    /// head's time, the contract's own checks.
+    #[test]
+    fn the_validator_s_refusals_are_told_by_their_codes() {
+        let state = fresh_state();
+        let (owner, to) = (addr(0x11), addr(0x22));
+        funded(&state, owner, to, 1_000_000, None);
+        DynamicPropertiesStore::new(state.dyn_props.clone()).save_latest_block_header_timestamp(10_000);
+        let validate = build(&state);
+        let mut expired = transfer_tx(owner, to, 1, b"");
+        expired.raw_data.as_mut().unwrap().expiration = 10_000;
+        assert_eq!(check(&validate, &expired, owner).unwrap_err().code, RefusalCode::Expiration);
+        let mut far = transfer_tx(owner, to, 1, b"");
+        far.raw_data.as_mut().unwrap().expiration = 10_000 + tron_mempool::MAXIMUM_TIME_UNTIL_EXPIRATION_MS + 1;
+        assert_eq!(check(&validate, &far, owner).unwrap_err().code, RefusalCode::Expiration);
+        let over = transfer_tx(owner, to, 2_000_000, b"");
+        assert_eq!(check(&validate, &over, owner).unwrap_err().code, RefusalCode::ContractValidate);
+        let mut fine = transfer_tx(owner, to, 1, b"");
+        fine.raw_data.as_mut().unwrap().expiration = 10_001;
+        check(&validate, &fine, owner).expect("expiring after the head's time");
+    }
+
+    /// The owner's account row that does not decode says nothing of the
+    /// signature: refused as OTHER_ERROR, not SIGERROR; once restored the
+    /// same transaction is admitted.
+    #[test]
+    fn an_unreadable_owner_account_is_not_a_signature_error() {
+        let state = fresh_state();
+        let (owner, to) = (addr(0x11), addr(0x22));
+        funded(&state, owner, to, 10_000_000, None);
+        let good = state.accounts.get(&owner).unwrap().unwrap();
+        state.accounts.put(&owner, &[0xff]).unwrap();
+        let validate = build(&state);
+        let tx = transfer_tx(owner, to, 1_000_000, b"");
+        let refused = check(&validate, &tx, owner).unwrap_err();
+        assert_eq!(refused.code, RefusalCode::Other, "{refused}");
+        state.accounts.put(&owner, &good).unwrap();
+        check(&validate, &tx, owner).expect("admitted once the row is whole");
     }
 
     fn addr(b: u8) -> [u8; 21] {
@@ -351,14 +517,14 @@ mod tests {
 
         // With a memo: the 1 TRX fee is debited first, so the actuator's
         // balance check fails → reject.
-        let err = validate(&transfer_tx(owner, to, amount, b"memo note")).unwrap_err();
+        let err = check(&validate, &transfer_tx(owner, to, amount, b"memo note"), owner).unwrap_err().reason;
         assert!(
             err.contains("insufficient balance"),
             "memo'd transfer over the post-fee balance must be rejected, got: {err}"
         );
 
         // Without a memo: no flat fee, balance covers `amount` → admitted.
-        validate(&transfer_tx(owner, to, amount, b""))
+        check(&validate, &transfer_tx(owner, to, amount, b""), owner)
             .expect("the same transfer without a memo is admitted");
 
         // With a memo AND enough to cover `amount + memo_fee` → admitted.
@@ -372,7 +538,7 @@ mod tests {
                 },
             )
             .unwrap();
-        validate(&transfer_tx(owner, to, amount, b"memo note"))
+        check(&validate, &transfer_tx(owner, to, amount, b"memo note"), owner)
             .expect("a memo'd transfer with balance >= amount + memo_fee is admitted");
     }
 }

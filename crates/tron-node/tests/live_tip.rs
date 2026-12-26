@@ -249,3 +249,147 @@ async fn block_inventory_adv_triggers_fetch_inv_data() {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
 }
+
+/// Read frames until the driver asks for blocks, answering its locators
+/// ("you have all I have") and keepalives on the way. `None` after `wait`.
+async fn next_fetch(
+    conn: &mut PeerConnection<tokio::net::TcpStream>,
+    genesis: tron_types::BlockId,
+    wait: Duration,
+) -> Option<Inventory> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        let frame = match tokio::time::timeout_at(until, conn.next_frame()).await {
+            Ok(Ok(Some(f))) => f,
+            _ => return None,
+        };
+        match frame.ty {
+            MessageType::FetchInvData => return Some(Inventory::decode(frame.payload).unwrap()),
+            MessageType::SyncBlockChain => {
+                let inv = ChainInventory {
+                    ids: vec![chain_inventory::BlockId {
+                        hash: genesis.as_bytes().to_vec(),
+                        number: 0,
+                    }],
+                    remain_num: 0,
+                };
+                conn.send_frame(Frame {
+                    ty: MessageType::BlockChainInventory,
+                    payload: inv.encode_to_vec().into(),
+                })
+                .await
+                .unwrap();
+            }
+            MessageType::Libp2pKeepAlivePing => {
+                let pong = tron_proto::libp2p::KeepAliveMessage {
+                    timestamp: tron_net::keepalive::keepalive_timestamp_ms(),
+                };
+                conn.send_frame(Frame {
+                    ty: MessageType::Libp2pKeepAlivePong,
+                    payload: pong.encode_to_vec().into(),
+                })
+                .await
+                .unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With first-advert fetch, a peer that announces next blocks and never
+/// delivers them is struck like a peer feeding fork blocks: each such
+/// block is asked for once, and after the third its announcements are
+/// ignored for a while.
+#[tokio::test(flavor = "current_thread")]
+async fn announced_blocks_that_never_come_get_the_peer_ignored_after_three() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let genesis = genesis_block_id(&mainnet_inputs());
+    let mock = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = PeerConnection::new(stream);
+        let from = Endpoint {
+            address: b"127.0.0.1".to_vec(),
+            address_ipv6: Vec::new(),
+            port: bound.port() as i32,
+            node_id: vec![0xAB; 64],
+        };
+        conn.libp2p_handshake(Libp2pHelloInputs {
+            from: from.clone(),
+            network_id: 11_111,
+            version: 2,
+            timestamp_ms: 0,
+        })
+        .await
+        .unwrap();
+        conn.handshake(HelloInputs {
+            from,
+            version: MAINNET_P2P_VERSION,
+            timestamp_ms: 0,
+            genesis,
+            solid: genesis,
+            head: genesis,
+            node_type: 0,
+            lowest_block_num: 0,
+            code_version: b"mock/0.0.1",
+        })
+        .await
+        .unwrap();
+        let fake = |tag: u8| {
+            let mut id = [tag; 32];
+            id[..8].copy_from_slice(&1u64.to_be_bytes()); // block 1 = head + 1
+            id.to_vec()
+        };
+        let announce = |id: Vec<u8>| Frame {
+            ty: MessageType::Inventory,
+            payload: Inventory { r#type: inventory::InventoryType::Block as i32, ids: vec![id] }
+                .encode_to_vec()
+                .into(),
+        };
+        for tag in 1..=3u8 {
+            conn.send_frame(announce(fake(tag))).await.unwrap();
+            let asked = next_fetch(&mut conn, genesis, Duration::from_secs(2))
+                .await
+                .unwrap_or_else(|| panic!("announcement {tag} must be fetched"));
+            assert_eq!(asked.ids, vec![fake(tag)]);
+            // Never delivered. Past the driver's deadline (15 × 100 ms) it
+            // counts against us; nothing is asked again meanwhile.
+            assert!(
+                next_fetch(&mut conn, genesis, Duration::from_millis(1800)).await.is_none(),
+                "an undelivered block must not be asked for twice"
+            );
+        }
+        conn.send_frame(announce(fake(4))).await.unwrap();
+        assert!(
+            next_fetch(&mut conn, genesis, Duration::from_secs(1)).await.is_none(),
+            "after three undelivered blocks the peer's announcements are ignored"
+        );
+    });
+
+    let (state, blocks_be) = fresh_state();
+    let cfg = SyncConfig {
+        peers: vec![bound.to_string()],
+        max_blocks: None,
+        tail_interval: Duration::from_secs(1),
+        initial_backoff: Duration::from_secs(30),
+        blocks_backend: blocks_be,
+        progress_log_interval: 0,
+        advertise_port: 18888,
+        tip_test: false,
+        p2p_rate_limits: Default::default(),
+        fetch_block_timeout: Duration::from_millis(100),
+        fetch_inflight_per_peer: 64,
+        peer_is_fast_forward: false,
+        follow_tip: false,
+    };
+    let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+    let driver_task = tokio::spawn(async move {
+        let mut driver = SyncDriver::new(state, cfg)
+            .with_leadership(Arc::new(tron_node::sync::SyncLeadership::new()))
+            .with_first_advert_fetch();
+        driver.run(shutdown_rx).await
+    });
+    mock.await.expect("mock peer assertions");
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
+}

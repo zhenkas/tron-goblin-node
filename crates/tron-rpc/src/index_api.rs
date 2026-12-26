@@ -1192,7 +1192,7 @@ async fn archive_trigger_constant(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     archive_method(
-        crate::methods::trigger_constant_contract,
+        crate::methods::trigger_constant_contract_at,
         &state,
         None,
         &q,

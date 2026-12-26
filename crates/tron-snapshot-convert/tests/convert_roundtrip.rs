@@ -241,10 +241,10 @@ fn a_table_that_cannot_be_read_fails_the_conversion_instead_of_losing_rows() {
     tables.sort();
     assert!(tables.len() > 2, "the fixture must hold several tables, has {}", tables.len());
     // A missing table is caught when the store is opened; one that is there
-    // but cannot be read (here: a directory under the table's name) is not.
+    // but cannot be read (here: a link to nothing) is not.
     let unreadable = &tables[tables.len() / 2];
     std::fs::remove_file(unreadable).unwrap();
-    std::fs::create_dir(unreadable).unwrap();
+    std::os::unix::fs::symlink(snap.join("nothing"), unreadable).unwrap();
 
     let data_dir = tmp("lost-table-dest");
     let opts = ConvertOptions { data_dir: data_dir.clone(), compression_zstd: false, keep_source: false };

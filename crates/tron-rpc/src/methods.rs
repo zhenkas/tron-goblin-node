@@ -3669,7 +3669,32 @@ fn constant_outcome_to_json(outcome: tron_tvm::execute::VmOutcome, energy_penalt
     v
 }
 
+/// `triggerConstantContract` on the latest state (HTTP
+/// `/wallet/triggerconstantcontract` and JSON-RPC `triggerConstantContract`).
+///
+/// The blocks are published store by store (each store its own batch), and a
+/// branch change rolls stores back one by one, so a call that reads the live
+/// stores while a block is applied can see one store before the block and
+/// another after it. Where the runtime attaches a committed-read gate (the
+/// fleet apply lock on a node without a witness), the whole execution — from
+/// the energy fee and the head header to the end of the VM — runs inside it:
+/// the answer is that of one applied state. Without a gate it reads as before.
 pub fn trigger_constant_contract(p: &Value, s: &RpcState) -> Result<Value, RpcError> {
+    let params = constant_call_params(p, s)?;
+    with_committed_state(s, || trigger_constant_contract_on(&params, s))
+}
+
+/// The same call over whatever state `s` names, taking no gate of its own:
+/// the latest call runs it inside its gate, the archive call over the
+/// at-height stores of its block.
+pub fn trigger_constant_contract_at(p: &Value, s: &RpcState) -> Result<Value, RpcError> {
+    let params = constant_call_params(p, s)?;
+    trigger_constant_contract_on(&params, s)
+}
+
+/// The checks that need no state, and the positional `[owner, contract,
+/// data]` form repacked as an object so one parser handles every shape.
+fn constant_call_params(p: &Value, s: &RpcState) -> Result<Value, RpcError> {
     // `vm.supportConstant` gate. java-tron rejects the RPC with
     // `CONTRACT_VALIDATE_ERROR` when this is off; the closest analog
     // here is our `invalid_request` error so clients see "unsupported".
@@ -3679,27 +3704,33 @@ pub fn trigger_constant_contract(p: &Value, s: &RpcState) -> Result<Value, RpcEr
              (set vm.supportConstant = true to enable)",
         ));
     }
-    let Some(b) = &s.eth_call_backends else {
-        return Err(RpcError::internal(
-            "triggerConstantContract not available: server built without EVM call backends",
-        ));
-    };
-    // Positional `[owner, contract, data]` form → repack into an object
-    // so the single parser handles every shape.
-    let params_obj;
-    let params = if p.get(0).and_then(|v| v.as_object()).is_some() {
-        p
-    } else {
-        let owner = p.get(0).and_then(|v| v.as_str()).unwrap_or("");
-        let contract_addr = p
-            .get(1)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| RpcError::invalid_params("missing contract address"))?;
-        let data = p.get(2).and_then(|v| v.as_str()).unwrap_or("0x");
-        params_obj = json!([{ "from": owner, "to": contract_addr, "data": data }]);
-        &params_obj
-    };
+    if s.eth_call_backends.is_none() {
+        return Err(no_constant_backends());
+    }
+    if p.get(0).and_then(|v| v.as_object()).is_some() {
+        return Ok(p.clone());
+    }
+    let owner = p.get(0).and_then(|v| v.as_str()).unwrap_or("");
+    let contract_addr = p
+        .get(1)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RpcError::invalid_params("missing contract address"))?;
+    let data = p.get(2).and_then(|v| v.as_str()).unwrap_or("0x");
+    Ok(json!([{ "from": owner, "to": contract_addr, "data": data }]))
+}
 
+fn no_constant_backends() -> RpcError {
+    RpcError::internal(
+        "triggerConstantContract not available: server built without EVM call backends",
+    )
+}
+
+/// Every read of state of one constant call: the energy fee, the head
+/// header, the VM.
+fn trigger_constant_contract_on(params: &Value, s: &RpcState) -> Result<Value, RpcError> {
+    let Some(b) = &s.eth_call_backends else {
+        return Err(no_constant_backends());
+    };
     let req = parse_constant_call_request(
         params,
         s.constant_call_energy_limit,
@@ -4011,7 +4042,7 @@ pub fn eth_send_raw_transaction_v2(p: &Value, s: &RpcState) -> Result<Value, Rpc
     let raw = parse_hex_bytes(hex_str)?;
     match mempool.submit_tron(&raw) {
         crate::mempool::SubmitOutcome::Accepted(tx_id) => Ok(Value::String(hex_bytes(&tx_id))),
-        crate::mempool::SubmitOutcome::Rejected(reason) => {
+        crate::mempool::SubmitOutcome::Rejected { reason, .. } => {
             Err(RpcError::invalid_params(format!("rejected: {reason}")))
         }
         crate::mempool::SubmitOutcome::Unsupported => Err(RpcError {
@@ -4026,32 +4057,73 @@ pub fn eth_send_raw_transaction_v2(p: &Value, s: &RpcState) -> Result<Value, Rpc
 /// Returns the TRON-style result envelope `{result, txid, code}`.
 /// Convert a signed TronWeb envelope to the FULL Transaction wire message.
 /// raw_data_hex is only Transaction.raw; treating it as Transaction drops signatures.
+/// The handler reads [`broadcast_envelope`] itself; this stays the tests'
+/// view of the signed-envelope contract.
+#[cfg(test)]
 fn broadcast_wire(value: &Value) -> Result<Vec<u8>, RpcError> {
-    if let Some(s) = value.as_str() { return parse_hex_bytes(s); }
+    match broadcast_envelope(value)? {
+        Envelope::Signed(wire) => Ok(wire),
+        Envelope::Unsigned => Err(RpcError::invalid_params("missing transaction signatures")),
+    }
+}
+
+/// What a body of `broadcasttransaction` is, read once for every path.
+enum Envelope {
+    /// The full Transaction wire message, signatures in it.
+    Signed(Vec<u8>),
+    /// A transaction whole in its form — non-empty canonical raw data,
+    /// every `txID` given a string naming its hash — that no one signed
+    /// (`signature` absent, null or empty): refused for its signature, as
+    /// java refuses it, never as a malformed body.
+    Unsigned,
+}
+/// The body read whole before anything is decided about its signature: a
+/// body that is no transaction is an error of the request, whether signed
+/// or not. A string is the wire itself, as before.
+fn broadcast_envelope(value: &Value) -> Result<Envelope, RpcError> {
+    if let Some(s) = value.as_str() {
+        return parse_hex_bytes(s).map(Envelope::Signed);
+    }
     let obj = value.as_object().ok_or_else(|| RpcError::invalid_params("missing transaction"))?;
     let decode = |s: &str| hex::decode(s.strip_prefix("0x").unwrap_or(s))
         .map_err(|e| RpcError::invalid_params(format!("bad transaction hex: {e}")));
     let encoded = decode(obj.get("raw_data_hex").and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("missing raw_data_hex on transaction object"))?)?;
+    // An empty raw decodes as a default one and encodes back to nothing:
+    // canonical, and no transaction.
+    if encoded.is_empty() {
+        return Err(RpcError::invalid_params("empty raw_data_hex on transaction object"));
+    }
     let raw = tron_proto::transaction::Raw::decode(encoded.as_slice())
         .map_err(|e| RpcError::invalid_params(format!("bad transaction raw_data: {e}")))?;
     if raw.encode_to_vec() != encoded {
         return Err(RpcError::invalid_params("non-canonical raw_data wire encoding"));
     }
-    if let Some(id) = obj.get("txID").and_then(Value::as_str) {
-        if decode(id)? != tron_crypto::hash::sha256(&encoded) {
-            return Err(RpcError::invalid_params("txID does not match raw_data_hex"));
+    // A `txID` given is checked by its type and its value: one that is no
+    // string (a number, a bool, null) is no id of this transaction.
+    match obj.get("txID") {
+        None => {}
+        Some(Value::String(id)) => {
+            if decode(id)? != tron_crypto::hash::sha256(&encoded) {
+                return Err(RpcError::invalid_params("txID does not match raw_data_hex"));
+            }
         }
+        Some(_) => return Err(RpcError::invalid_params("txID must be a hex string")),
     }
-    let signatures = obj.get("signature").and_then(Value::as_array)
-        .ok_or_else(|| RpcError::invalid_params("missing transaction signatures"))?;
-    if signatures.is_empty() { return Err(RpcError::invalid_params("missing transaction signatures")); }
+    let signatures = match obj.get("signature") {
+        None | Some(Value::Null) => return Ok(Envelope::Unsigned),
+        Some(Value::Array(signatures)) if signatures.is_empty() => return Ok(Envelope::Unsigned),
+        Some(Value::Array(signatures)) => signatures,
+        Some(_) => return Err(RpcError::invalid_params("invalid transaction signatures")),
+    };
     let signatures = signatures.iter().map(|s| {
         let bytes = decode(s.as_str().ok_or_else(|| RpcError::invalid_params("invalid signature"))?)?;
         if bytes.len() != 65 { return Err(RpcError::invalid_params("signature must contain 65 bytes")); }
         Ok(bytes)
     }).collect::<Result<Vec<_>, RpcError>>()?;
-    Ok(tron_proto::Transaction { raw_data: Some(raw), signature: signatures, ..Default::default() }.encode_to_vec())
+    Ok(Envelope::Signed(
+        tron_proto::Transaction { raw_data: Some(raw), signature: signatures, ..Default::default() }.encode_to_vec(),
+    ))
 }
 
 pub fn broadcast_transaction_v2(p: &Value, s: &RpcState) -> Result<Value, RpcError> {
@@ -4062,16 +4134,26 @@ pub fn broadcast_transaction_v2(p: &Value, s: &RpcState) -> Result<Value, RpcErr
             "message": "broadcastTransaction not supported on this node (no mempool attached)",
         }));
     };
-    let raw = broadcast_wire(p.get(0).ok_or_else(|| RpcError::invalid_params("missing transaction"))?)?;
+    let transaction = p.get(0).ok_or_else(|| RpcError::invalid_params("missing transaction"))?;
+    let raw = match broadcast_envelope(transaction)? {
+        Envelope::Signed(wire) => wire,
+        Envelope::Unsigned => {
+            return Ok(json!({
+                "result": false,
+                "code": crate::mempool::RefusalCode::Signature.java_name(),
+                "message": "transaction has no signatures",
+            }))
+        }
+    };
     match mempool.submit_tron(&raw) {
         crate::mempool::SubmitOutcome::Accepted(tx_id) => Ok(json!({
             "result": true,
             "txid": hex_bytes(&tx_id),
             "code": "SUCCESS",
         })),
-        crate::mempool::SubmitOutcome::Rejected(reason) => Ok(json!({
+        crate::mempool::SubmitOutcome::Rejected { code, reason } => Ok(json!({
             "result": false,
-            "code": "BANDWIDTH_ERROR",
+            "code": code.java_name(),
             "message": reason,
         })),
         crate::mempool::SubmitOutcome::Unsupported => Ok(json!({
@@ -5785,6 +5867,70 @@ fn encode_asset(id: i64, a: &tron_proto::AssetIssueContract) -> Value {
 // Transaction lookup + misc
 // =============================================================================
 
+/// The applied head's number, read so that a failure of the store is the
+/// answer's error; no value stored proves no height, and is one too.
+fn applied_head(s: &RpcState) -> Result<i64, RpcError> {
+    s.dyn_props
+        .try_latest_block_header_number()
+        .map_err(|e| RpcError::internal(format!("head read: {e}")))?
+        .ok_or_else(|| RpcError::internal("head height unknown"))
+}
+/// The final block's number, the same way.
+fn final_head(s: &RpcState) -> Result<i64, RpcError> {
+    s.dyn_props
+        .try_latest_solidified_block_num()
+        .map_err(|e| RpcError::internal(format!("final block read: {e}")))?
+        .ok_or_else(|| RpcError::internal("final height unknown"))
+}
+/// What the canonical block at a referenced height says of a transaction.
+enum InBlock {
+    Found(tron_proto::Transaction),
+    /// The block was read and holds no transaction of that id.
+    Absent,
+    /// No body to read at that height: the block was pruned.
+    Pruned,
+}
+/// The transaction `id` in the canonical block at `num`: the block's stored
+/// bytes read once, decoded, and its transactions matched by the ids of
+/// their original wire bytes (java `getRawHash`) from those same bytes — a
+/// re-encode hash misses transactions whose raw_data carries unknown fields
+/// — or, where a span cannot be derived, by the re-encode hash. A failure to
+/// read or decode is the source's error, never taken for an absence.
+fn in_canonical_block(s: &RpcState, num: i64, id: &[u8; 32]) -> Result<InBlock, RpcError> {
+    use prost::Message as _;
+    // Above the applied head nothing is included, whatever the index or the
+    // block store hold there: a branch since replaced by a shorter one, or an
+    // index entry written before its block was executed (sync.rs).
+    if num > applied_head(s)? {
+        return Ok(InBlock::Absent);
+    }
+    let block_id = match s.block_index.get(num) {
+        Ok(block_id) => block_id,
+        // At or below the head with no index entry: the index was pruned.
+        Err(tron_chainbase::StoreError::NotFound) => return Ok(InBlock::Pruned),
+        Err(e) => return Err(RpcError::internal(format!("block index read at {num}: {e}"))),
+    };
+    let bytes = match s.blocks.get_raw(&block_id) {
+        Ok(bytes) => bytes,
+        Err(tron_chainbase::StoreError::NotFound) => return Ok(InBlock::Pruned),
+        Err(e) => return Err(RpcError::internal(format!("block read at {num}: {e}"))),
+    };
+    let block = tron_proto::Block::decode(bytes.as_slice())
+        .map_err(|e| RpcError::internal(format!("block decode at {num}: {e}")))?;
+    let wire = tron_types::tx_wire_infos_from_block_bytes(&bytes);
+    for (i, tx) in block.transactions.into_iter().enumerate() {
+        let tx_id = wire
+            .as_ref()
+            .and_then(|w| w.get(i))
+            .and_then(|w| w.tx_id)
+            .or_else(|| tx.raw_data.as_ref().map(|r| tron_crypto::hash::sha256(&r.encode_to_vec())));
+        if tx_id.as_ref() == Some(id) {
+            return Ok(InBlock::Found(tx));
+        }
+    }
+    Ok(InBlock::Absent)
+}
+
 /// `getTransactionById(tx_id)` — raw `Transaction` proto by sha256
 /// transaction id. java-tron's HTTP API returns the protobuf encoded
 /// as JSON; we emit a flat object with the key fields wallets need
@@ -5814,41 +5960,22 @@ pub fn get_transaction_by_id(p: &Value, s: &RpcState) -> Result<Value, RpcError>
     };
     let tx = match stored {
         tron_chainbase::StoredTransaction::Full(tx) => tx,
-        tron_chainbase::StoredTransaction::BlockRef(num) => {
-            // Resolve the full body through the canonical block — one
-            // block read, exactly java-tron's lite-node lookup path.
-            // Match by the stored wire-derived ids — a re-encode hash
-            // misses txs whose raw_data carries unknown fields.
-            let hydrated = s
-                .block_index
-                .get(num)
-                .ok()
-                .and_then(|block_id| {
-                    s.blocks.get(&block_id).ok().map(|block| (block_id, block))
-                })
-                .and_then(|(block_id, block)| {
-                    let tx_ids = s.blocks.tx_ids_for(&block_id, &block);
-                    block
-                        .transactions
-                        .into_iter()
-                        .zip(tx_ids)
-                        .find(|(_, tid)| *tid == id)
-                        .map(|(tx, _)| tx)
-                });
-            match hydrated {
-                Some(tx) => tx,
-                None => {
-                    // Ref exists but the body is gone (pruned block) —
-                    // surface the minimal shape so clients know the tx
-                    // exists.
-                    return Ok(json!({
-                        "txID": hex_bytes(&id),
-                        "status": "block_ref_only",
-                        "block_num": num,
-                    }));
-                }
+        tron_chainbase::StoredTransaction::BlockRef(num) => match in_canonical_block(s, num, &id)? {
+            InBlock::Found(tx) => tx,
+            // The canonical block at that height was read and does not hold
+            // it: its block was replaced (a reorg; the reference outlives
+            // it). The transaction is in no block: as for an unknown id.
+            InBlock::Absent => return Ok(Value::Null),
+            // The block's body is gone (pruned): the minimal shape, so
+            // clients know the transaction exists.
+            InBlock::Pruned => {
+                return Ok(json!({
+                    "txID": hex_bytes(&id),
+                    "status": "block_ref_only",
+                    "block_num": num,
+                }));
             }
-        }
+        },
     };
 
     // Full java/TronGrid raw_data shape (decoded contract `parameter.value`,
@@ -6482,7 +6609,10 @@ pub fn get_transaction_by_id_solidity(p: &Value, s: &RpcState) -> Result<Value, 
             }
             None => None,
         };
-        if !matches!(height, Some(h) if h >= 0 && h <= solidified_head(s)) {
+        let Some(height) = height else {
+            return Ok(Value::Null);
+        };
+        if height < 0 || height > final_head(s)? {
             return Ok(Value::Null);
         }
         get_transaction_by_id(p, s)
@@ -8844,7 +8974,6 @@ mod tronweb_broadcast_tests {
 #[cfg(test)]
 mod signed_broadcast_parser_regression {
     use super::*;
-    use prost::Message as _;
 
     fn fixture() -> (tron_proto::transaction::Raw, Value) {
         let contract = crate::builder::wrap_contract(

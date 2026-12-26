@@ -955,7 +955,7 @@ fn submit_handle_ops(
         .map_err(|e| RpcError::internal(format!("bundler tx sign failed: {e:?}")))?;
     match mempool.submit_tron(&tx.encode_to_vec()) {
         crate::mempool::SubmitOutcome::Accepted(id) => Ok(id),
-        crate::mempool::SubmitOutcome::Rejected(reason) => {
+        crate::mempool::SubmitOutcome::Rejected { reason, .. } => {
             Err(RpcError::server_error(format!("bundle tx rejected: {reason}")))
         }
         crate::mempool::SubmitOutcome::Unsupported => {

@@ -38,6 +38,7 @@ use tracing::debug;
 use tron_chainbase::KvBackend;
 use tron_proto::Transaction;
 use tron_rpc::mempool::{Mempool, SubmitOutcome};
+pub use tron_rpc::mempool::RefusalCode;
 
 /// Mempool configuration. Sensible defaults are exposed via
 /// [`MempoolConfig::default`]; tweak before passing to `TxMempool::new`.
@@ -157,7 +158,46 @@ pub enum MempoolError {
     #[error("per-sender pending limit reached ({pending} >= {cap})")]
     SenderLimit { pending: usize, cap: usize },
     #[error("state validation failed: {0}")]
-    ValidationFailed(String),
+    ValidationFailed(Refusal),
+}
+
+/// A refusal of the state-aware validator: why, by its code, and the text
+/// wallets see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: RefusalCode,
+    pub reason: String,
+}
+impl Refusal {
+    pub fn new(code: RefusalCode, reason: impl Into<String>) -> Self {
+        Self { code, reason: reason.into() }
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+/// A refusal named by its text alone is the contract's own checks'.
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::new(RefusalCode::ContractValidate, reason)
+    }
+}
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::new(RefusalCode::ContractValidate, reason)
+    }
+}
+
+/// What the pool knows of a transaction when it asks the validator: the
+/// transaction, the id the network names it by, and the signers recovered
+/// against that id — so the validator checks permissions on the same
+/// signers without recovering them again.
+pub struct Admission<'a> {
+    pub tx: &'a Transaction,
+    pub tx_id: &'a [u8; 32],
+    pub signers: &'a [tron_crypto::address::Address],
 }
 
 impl MempoolError {
@@ -182,17 +222,41 @@ impl MempoolError {
             MempoolError::ValidationFailed(_) => "validation_failed",
         }
     }
+    /// The code of `Return.response_code` the refusal is told by.
+    pub fn refusal_code(&self) -> RefusalCode {
+        match self {
+            MempoolError::Decode(_) | MempoolError::MissingRawData => RefusalCode::Other,
+            MempoolError::NoSignatures | MempoolError::BadSignature(_) | MempoolError::BadSignatureLength { .. } => {
+                RefusalCode::Signature
+            }
+            MempoolError::Expired { .. } | MempoolError::ExpirationTooFar { .. } => RefusalCode::Expiration,
+            MempoolError::Duplicate | MempoolError::AlreadyIncluded => RefusalCode::Duplicate,
+            MempoolError::Full { .. } | MempoolError::BytesFull { .. } | MempoolError::SenderLimit { .. } => {
+                RefusalCode::Busy
+            }
+            MempoolError::TxTooLarge { .. } => RefusalCode::TooBig,
+            MempoolError::ValidationFailed(refusal) => refusal.code,
+        }
+    }
 }
 
 /// State-aware validator hook. Called after the cheap stateless checks
 /// (decode / sig / expiration / dedup) but before the tx is inserted
-/// into the pending map. Return `Err(reason)` to reject the tx; the
-/// reason surfaces as `MempoolError::ValidationFailed`.
+/// into the pending map, with the pool's lock released. Return
+/// `Err(refusal)` to reject the tx; it surfaces as
+/// `MempoolError::ValidationFailed`, told by the refusal's code.
 ///
-/// Production setups wire this to `tron_actuator::dispatch_validate`
-/// against current state so peers don't reject our broadcasts.
-/// Test / standalone setups can omit it.
-pub type TxValidatorFn = Box<dyn Fn(&Transaction) -> Result<(), String> + Send + Sync>;
+/// Production setups wire this to `tron_actuator::dispatch_validate` and
+/// the permission check against current state so peers don't reject our
+/// broadcasts. Test / standalone setups can omit it.
+pub type TxValidatorFn = Box<dyn Fn(&Admission<'_>) -> Result<(), Refusal> + Send + Sync>;
+
+/// The calendar clock a pool judges expirations and ages by, in ms since
+/// the Unix epoch. The node's pool reads the host's ([`now_ms`]); a chain
+/// in memory under test may give its own, so that its whole stand moves
+/// through calendar time together. The windows themselves are the
+/// configuration's either way.
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// A tx waiting in the mempool.
 #[derive(Debug, Clone)]
@@ -216,6 +280,13 @@ pub struct PendingTx {
 
 pub struct TxMempool {
     inner: Mutex<Inner>,
+    /// The order of the pool's changes: every change of the pending set
+    /// (admission, inclusion, discard, eviction) holds it from its change in
+    /// memory through its write to disk, so the disk sees the changes of one
+    /// id in the order memory did — a late delete never erases the put of an
+    /// id admitted again meanwhile, nor a late put revive one let go. Taken
+    /// before `inner`, never across the validator; reads do not take it.
+    order: Mutex<()>,
     broadcast: broadcast::Sender<[u8; 32]>,
     config: MempoolConfig,
     validator: Option<TxValidatorFn>,
@@ -231,6 +302,8 @@ pub struct TxMempool {
     /// Updated on every `submit` outcome (accepted / rejected-by-reason)
     /// and on each `evict_expired` sweep.
     metrics: Option<Arc<tron_rpc::Metrics>>,
+    /// The calendar clock; the host's when none is given.
+    clock: Option<ClockFn>,
 }
 
 struct Inner {
@@ -253,12 +326,25 @@ impl TxMempool {
                 recently_included: HashMap::new(),
                 recently_included_order: std::collections::VecDeque::new(),
             }),
+            order: Mutex::new(()),
             broadcast: tx,
             config,
             validator: None,
             persistence: None,
             metrics: None,
+            clock: None,
         }
+    }
+
+    /// Judge expirations and ages by `clock` instead of the host's.
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Now, by the pool's clock.
+    fn now(&self) -> i64 {
+        self.clock.as_ref().map_or_else(now_ms, |clock| clock())
     }
 
     /// Attach a metrics sink. Tracks accepted / rejected-by-reason
@@ -336,7 +422,7 @@ impl TxMempool {
     /// runs through one metrics accounting site (instead of sprinkling
     /// counter bumps into every `return Err(...)`).
     fn submit_inner(&self, raw: &[u8], is_local: bool) -> Result<[u8; 32], MempoolError> {
-        let now_ms = now_ms();
+        let now_ms = self.now();
 
         // Reject oversized txs before the (more expensive) decode. Bounds
         // per-tx memory; mirrors java-tron's on-chain size limit.
@@ -442,11 +528,13 @@ impl TxMempool {
         // peer would reject on receive. Skipped when no validator is
         // attached (test / standalone setups).
         if let Some(v) = &self.validator {
-            if let Err(reason) = v(&tx) {
-                return Err(MempoolError::ValidationFailed(reason));
+            if let Err(refusal) = v(&Admission { tx: &tx, tx_id: &tx_id, signers: &signers }) {
+                return Err(MempoolError::ValidationFailed(refusal));
             }
         }
 
+        // From here to the disk write, in the pool's order of changes.
+        let order = self.ordered();
         let mut inner = self.inner.lock().unwrap();
         // Re-check dup after dropping + re-acquiring the lock around
         // the validator call.
@@ -462,7 +550,57 @@ impl TxMempool {
         // Age out expired / timed-out txs before the cap check, so a
         // steady stream of fresh txs (and the running sweep) keep the
         // pool churning instead of latching at the cap.
-        Self::evict_expired_inner(&mut inner, now_ms, self.config.pending_timeout_ms);
+        let evicted = Self::evict_expired_inner(&mut inner, now_ms, self.config.pending_timeout_ms);
+        let pending = PendingTx {
+            tx,
+            raw_bytes: raw.to_vec(),
+            tx_id,
+            received_at_ms: now_ms,
+            expiration_ms,
+            sender,
+            local: is_local,
+        };
+        let admitted = self.admit_inner(&mut inner, pending);
+        drop(inner);
+
+        // On disk in the same turn of the order, outside the pool's lock:
+        // what the sweep took out of memory leaves the disk too (else a
+        // reload brings back what timed out before it expired), whether or
+        // not this transaction was admitted; then this one, if it was.
+        // Persist after the in-memory insert so a crash between the
+        // insert and broadcast leaves a recoverable on-disk entry.
+        // A persistence write failure is best-effort and logged — the
+        // in-memory pending entry is still authoritative for this
+        // process; a crash before the persist would have produced
+        // identical observable state.
+        if let Some(p) = &self.persistence {
+            for id in &evicted {
+                if let Err(e) = p.delete(id) {
+                    debug!(error = %e, "mempool persistence delete failed");
+                }
+            }
+            if admitted.is_ok() {
+                if let Err(e) = p.put(&tx_id, raw) {
+                    debug!(error = %e, "mempool persistence put failed");
+                }
+            }
+        }
+        drop(order);
+        admitted?;
+
+        // Best-effort broadcast — if no subscribers, send() errors
+        // with NoReceivers; that's fine, the tx still lives in the
+        // pending map for any future subscriber to pull via get().
+        match self.broadcast.send(tx_id) {
+            Ok(n) => debug!(tx_id = %hex_short(&tx_id), subscribers = n, "broadcast"),
+            Err(_) => debug!(tx_id = %hex_short(&tx_id), "broadcast: no subscribers"),
+        }
+        Ok(tx_id)
+    }
+
+    /// The pool's caps, then the transaction in: under the pool's lock.
+    fn admit_inner(&self, inner: &mut Inner, pending: PendingTx) -> Result<(), MempoolError> {
+        let (raw, sender, is_local) = (&pending.raw_bytes, pending.sender, pending.local);
         // Peer relay is held below `max_size - local_reserved`; operator
         // (local) submits may use the full `max_size`. java-tron checks
         // its cap only on the local path and never make-room-evicts, so a
@@ -505,38 +643,13 @@ impl TxMempool {
             });
         }
 
-        let pending = PendingTx {
-            tx,
-            raw_bytes: raw.to_vec(),
-            tx_id,
-            received_at_ms: now_ms,
-            expiration_ms,
-            sender,
-            local: is_local,
-        };
-        inner.pending.insert(tx_id, pending);
-        drop(inner);
+        inner.pending.insert(pending.tx_id, pending);
+        Ok(())
+    }
 
-        // Persist after the in-memory insert so a crash between the
-        // insert and broadcast leaves a recoverable on-disk entry.
-        // A persistence write failure is best-effort and logged — the
-        // in-memory pending entry is still authoritative for this
-        // process; a crash before the persist would have produced
-        // identical observable state.
-        if let Some(p) = &self.persistence {
-            if let Err(e) = p.put(&tx_id, raw) {
-                debug!(error = %e, "mempool persistence put failed");
-            }
-        }
-
-        // Best-effort broadcast — if no subscribers, send() errors
-        // with NoReceivers; that's fine, the tx still lives in the
-        // pending map for any future subscriber to pull via get().
-        match self.broadcast.send(tx_id) {
-            Ok(n) => debug!(tx_id = %hex_short(&tx_id), subscribers = n, "broadcast"),
-            Err(_) => debug!(tx_id = %hex_short(&tx_id), "broadcast: no subscribers"),
-        }
-        Ok(tx_id)
+    /// A turn in the pool's order of changes (the `order` field).
+    fn ordered(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn pending_count(&self) -> usize {
@@ -555,7 +668,8 @@ impl TxMempool {
     /// after a tx gets included in a produced block — otherwise the
     /// same tx would get re-broadcast on every block.
     pub fn remove(&self, tx_id: &[u8; 32]) -> bool {
-        let now = now_ms();
+        let now = self.now();
+        let _order = self.ordered();
         let removed = {
             let mut inner = self.inner.lock().unwrap();
             let removed = inner.pending.remove(tx_id).is_some();
@@ -590,6 +704,38 @@ impl TxMempool {
         removed
     }
 
+    /// Let a pending tx go that a block will not take: the producer's trial
+    /// run found it invalid on the state the block's accepted prefix leaves.
+    /// Unlike [`Self::remove`] it marks nothing as included — the tx was not,
+    /// and it may come again once its conditions hold, without a false
+    /// DUP_TRANSACTION_ERROR in between — and it never touches the mark of a
+    /// tx that really was included. Out of memory and off the disk in one
+    /// turn of the pool's order of changes, so an admission of the same id
+    /// after it is written after its delete. `false` when it was not pending.
+    pub fn discard_pending(&self, tx_id: &[u8; 32]) -> bool {
+        let order = self.ordered();
+        let removed = self.inner.lock().unwrap().pending.remove(tx_id).is_some();
+        if removed {
+            if let Some(p) = &self.persistence {
+                if let Err(e) = p.delete(tx_id) {
+                    debug!(error = %e, "mempool persistence delete failed");
+                }
+            }
+        }
+        drop(order);
+        if removed {
+            if let Some(m) = &self.metrics {
+                m.set_mempool_size(self.pending_count() as i64);
+            }
+        }
+        removed
+    }
+
+    /// Whether `tx_id` is marked as recently included (a block took it).
+    pub fn is_recently_included(&self, tx_id: &[u8; 32]) -> bool {
+        self.inner.lock().unwrap().recently_included.contains_key(tx_id)
+    }
+
     /// Forget a recent-inclusion record so the tx can be re-admitted. Called
     /// on reorg for txs from reverted (now non-canonical) blocks — they are
     /// no longer included and must be eligible for the winning fork.
@@ -605,6 +751,7 @@ impl TxMempool {
     /// drives this on a timer so the pool churns; `submit` also runs it
     /// implicitly before the cap check.
     pub fn evict_expired(&self, now_ms: i64) -> usize {
+        let order = self.ordered();
         let mut inner = self.inner.lock().unwrap();
         let evicted_ids =
             Self::evict_expired_inner(&mut inner, now_ms, self.config.pending_timeout_ms);
@@ -626,6 +773,7 @@ impl TxMempool {
                 }
             }
         }
+        drop(order);
         if let Some(m) = &self.metrics {
             if n > 0 {
                 m.inc_mempool_evicted_expired(n as u64);
@@ -748,7 +896,7 @@ impl Mempool for TxMempool {
     fn submit_tron(&self, raw: &[u8]) -> SubmitOutcome {
         match self.submit_local(raw) {
             Ok(id) => SubmitOutcome::Accepted(id),
-            Err(e) => SubmitOutcome::Rejected(e.to_string()),
+            Err(e) => SubmitOutcome::Rejected { code: e.refusal_code(), reason: e.to_string() },
         }
     }
 
@@ -1000,6 +1148,33 @@ mod tests {
         assert_eq!(m.pending_count(), 1);
     }
 
+    /// A pool given a calendar clock a day ahead of the host's judges by it
+    /// alone: a fresh transaction made by that clock is taken although the
+    /// host's pool finds it too far ahead; one that expired by that clock is
+    /// refused although the host's pool would take it; the window is still
+    /// one day from that clock, no wider.
+    #[test]
+    fn a_pool_with_its_own_clock_judges_expirations_by_it() {
+        const DAY: i64 = 24 * 60 * 60 * 1_000;
+        let ahead = || TxMempool::new(MempoolConfig::default()).with_clock(Arc::new(|| now_ms() + DAY));
+        // Made a minute before it expires, by the clock a day ahead.
+        let fresh = signed_tx(1, DAY + 60_000);
+        let host = TxMempool::new(MempoolConfig::default());
+        assert!(matches!(host.submit(&fresh).unwrap_err(), MempoolError::ExpirationTooFar { .. }));
+        let m = ahead();
+        m.submit(&fresh).expect("fresh by its clock");
+        assert_eq!(m.pending_count(), 1);
+        // Made by the host's clock: expired a day ahead.
+        let old = signed_tx(2, 60_000);
+        host.submit(&old).expect("fresh by the host's clock");
+        assert!(matches!(ahead().submit(&old).unwrap_err(), MempoolError::Expired { .. }));
+        // The window is the configuration's, from the pool's clock.
+        let m = ahead();
+        m.submit(&signed_tx(3, 2 * DAY - 60_000)).expect("just inside the window");
+        let err = m.submit(&signed_tx(4, 2 * DAY + 60 * 60 * 1_000)).unwrap_err();
+        assert!(matches!(err, MempoolError::ExpirationTooFar { max_window_ms: MAXIMUM_TIME_UNTIL_EXPIRATION_MS, .. }), "{err:?}");
+    }
+
     #[test]
     fn submit_duplicate_rejected() {
         let m = TxMempool::new(MempoolConfig::default());
@@ -1169,18 +1344,69 @@ mod tests {
         assert_eq!(m.pending_count(), 1);
     }
 
+    /// Every refusal a wallet gets through the RPC trait says why by its
+    /// code: a duplicate in the pool and one just included alike, expired,
+    /// unsigned, too large, and the validator's own code.
+    #[test]
+    fn each_refusal_through_the_rpc_trait_is_told_by_its_code() {
+        use tron_rpc::mempool::{Mempool as _, SubmitOutcome};
+        let code = |m: &TxMempool, bytes: &[u8]| match m.submit_tron(bytes) {
+            SubmitOutcome::Rejected { code, .. } => code,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let m = TxMempool::new(MempoolConfig::default());
+        let bytes = signed_tx(1, 60_000);
+        let id = match m.submit_tron(&bytes) {
+            SubmitOutcome::Accepted(id) => id,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        assert_eq!(code(&m, &bytes), RefusalCode::Duplicate, "held");
+        assert!(m.remove(&id));
+        assert_eq!(code(&m, &bytes), RefusalCode::Duplicate, "just included");
+        assert_eq!(code(&m, &signed_tx(2, -60_000)), RefusalCode::Expiration);
+        let mut unsigned = Transaction::decode(signed_tx(3, 60_000).as_slice()).unwrap();
+        unsigned.signature.clear();
+        assert_eq!(code(&m, &unsigned.encode_to_vec()), RefusalCode::Signature);
+        let small = TxMempool::new(MempoolConfig { per_tx_max_bytes: 8, ..MempoolConfig::default() });
+        assert_eq!(code(&small, &signed_tx(4, 60_000)), RefusalCode::TooBig);
+        let refusing = TxMempool::new(MempoolConfig::default())
+            .with_validator(Box::new(|_: &Admission<'_>| Err(Refusal::new(RefusalCode::Signature, "not the owner's"))));
+        assert_eq!(code(&refusing, &signed_tx(5, 60_000)), RefusalCode::Signature);
+        assert_eq!(MempoolError::Decode("x".into()).refusal_code(), RefusalCode::Other);
+        assert_eq!(MempoolError::Full { size: 1, max: 1 }.refusal_code(), RefusalCode::Busy);
+        assert_eq!(MempoolError::SenderLimit { pending: 1, cap: 1 }.refusal_code(), RefusalCode::Busy);
+    }
+
+    /// The validator is given the signers the pool recovered, against the
+    /// id the pool names the transaction by.
+    #[test]
+    fn the_validator_is_given_the_recovered_signers_and_the_wire_id() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let kept = seen.clone();
+        let m = TxMempool::new(MempoolConfig::default()).with_validator(Box::new(move |a: &Admission<'_>| {
+            *kept.lock().unwrap() = Some((*a.tx_id, a.signers.to_vec()));
+            Ok(())
+        }));
+        let bytes = signed_tx(1, 60_000);
+        let id = m.submit(&bytes).unwrap();
+        let tx = Transaction::decode(bytes.as_slice()).unwrap();
+        let (given, signers) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(given, id);
+        assert_eq!(signers, tron_types::recover_all_signers_with_id(&tx, &id).unwrap());
+    }
+
     #[test]
     fn validator_rejection_surfaces_as_validation_failed() {
         // Validator that rejects every tx — verifies the hook fires
         // and the reason propagates verbatim into the error variant.
         let m = TxMempool::new(MempoolConfig::default()).with_validator(Box::new(
-            |_tx: &Transaction| Err("insufficient balance for fee".into()),
+            |_: &Admission<'_>| Err("insufficient balance for fee".into()),
         ));
         let bytes = signed_tx(1, 60_000);
         let err = m.submit(&bytes).unwrap_err();
         match err {
-            MempoolError::ValidationFailed(reason) => {
-                assert_eq!(reason, "insufficient balance for fee");
+            MempoolError::ValidationFailed(refusal) => {
+                assert_eq!(refusal, Refusal::new(RefusalCode::ContractValidate, "insufficient balance for fee"));
             }
             other => panic!("expected ValidationFailed, got: {other:?}"),
         }
@@ -1191,7 +1417,7 @@ mod tests {
     #[test]
     fn validator_pass_admits_tx_normally() {
         let m = TxMempool::new(MempoolConfig::default())
-            .with_validator(Box::new(|_tx: &Transaction| Ok(())));
+            .with_validator(Box::new(|_: &Admission<'_>| Ok(())));
         let bytes = signed_tx(1, 60_000);
         m.submit(&bytes).expect("validator passed, tx accepted");
         assert_eq!(m.pending_count(), 1);
@@ -1220,6 +1446,30 @@ mod tests {
         assert!(backend.contains(&id).unwrap());
         assert!(m.remove(&id));
         assert!(!backend.contains(&id).unwrap());
+    }
+
+    /// A tx a block will not take leaves the pool and its persistence, marked
+    /// as nothing: submitted again it is admitted (no false duplicate), and
+    /// the mark of a tx that was included is never touched.
+    #[test]
+    fn a_discarded_tx_leaves_unmarked_and_may_come_again() {
+        let backend: std::sync::Arc<dyn KvBackend> =
+            std::sync::Arc::new(tron_chainbase::MemBackend::new());
+        let m = TxMempool::new(MempoolConfig::default())
+            .with_persistence(backend.clone());
+        let (dropped, included) = (signed_tx(1, 60_000), signed_tx(2, 60_000));
+        let (d, i) = (m.submit(&dropped).unwrap(), m.submit(&included).unwrap());
+        assert!(m.remove(&i), "included");
+        assert!(m.discard_pending(&d));
+        assert!(m.get(&d).is_none() && !backend.contains(&d).unwrap());
+        assert!(!m.is_recently_included(&d), "not marked as included");
+        assert!(m.is_recently_included(&i), "the included one's mark stays");
+        // Discarding what is not pending changes nothing, the mark included.
+        assert!(!m.discard_pending(&i));
+        assert!(!m.discard_pending(&d));
+        assert!(m.is_recently_included(&i));
+        assert_eq!(m.submit(&dropped).unwrap(), d, "admitted again");
+        assert!(matches!(m.submit(&included), Err(_)), "the included one stays a duplicate");
     }
 
     #[test]
@@ -1253,6 +1503,159 @@ mod tests {
             backend.get(&[0u8; 32]).unwrap().as_deref(),
             Some(b"untouched".as_slice())
         );
+    }
+
+    /// A disk that holds the next write of a kind (`"put"` / `"delete"`)
+    /// between two barriers — entered, then let go — and tells of every
+    /// write it makes.
+    struct HeldDisk {
+        inner: tron_chainbase::MemBackend,
+        hold: std::sync::Mutex<Option<&'static str>>,
+        entered: std::sync::Barrier,
+        release: std::sync::Barrier,
+        writes: std::sync::Mutex<std::sync::mpsc::Sender<&'static str>>,
+    }
+    impl HeldDisk {
+        fn new() -> (std::sync::Arc<Self>, std::sync::mpsc::Receiver<&'static str>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let disk = Self {
+                inner: tron_chainbase::MemBackend::new(),
+                hold: std::sync::Mutex::new(None),
+                entered: std::sync::Barrier::new(2),
+                release: std::sync::Barrier::new(2),
+                writes: std::sync::Mutex::new(tx),
+            };
+            (std::sync::Arc::new(disk), rx)
+        }
+        fn write(&self, kind: &'static str) {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                if *hold == Some(kind) {
+                    *hold = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if held {
+                self.entered.wait();
+                self.release.wait();
+            }
+            let _ = self.writes.lock().unwrap().send(kind);
+        }
+    }
+    impl KvBackend for HeldDisk {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, tron_chainbase::KvError> {
+            self.inner.get(key)
+        }
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), tron_chainbase::KvError> {
+            self.write("put");
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &[u8]) -> Result<(), tron_chainbase::KvError> {
+            self.write("delete");
+            self.inner.delete(key)
+        }
+        fn write_batch(&self, ops: &[tron_chainbase::WriteOp]) -> Result<(), tron_chainbase::KvError> {
+            self.inner.write_batch(ops)
+        }
+        fn scan_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tron_chainbase::KvError> {
+            self.inner.scan_all()
+        }
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tron_chainbase::KvError> {
+            self.inner.scan_prefix(prefix)
+        }
+    }
+
+    /// The delete of a discard held on its way to disk, the same id
+    /// admitted again meanwhile (its conditions restored): the admission's
+    /// put comes only after that delete, so the id is pending in memory and
+    /// on disk — also after a restart from the disk.
+    #[test]
+    fn a_late_delete_of_a_discard_never_erases_the_admission_after_it() {
+        let (disk, writes) = HeldDisk::new();
+        let backend: std::sync::Arc<dyn KvBackend> = disk.clone();
+        let pool = std::sync::Arc::new(TxMempool::new(MempoolConfig::default()).with_persistence(backend.clone()));
+        let raw = signed_tx(1, 600_000);
+        let id = pool.submit(&raw).unwrap();
+        assert_eq!(writes.recv().unwrap(), "put");
+
+        *disk.hold.lock().unwrap() = Some("delete");
+        let discard = {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.discard_pending(&id))
+        };
+        disk.entered.wait(); // out of memory, its delete not yet on disk
+        let again = {
+            let (pool, raw) = (pool.clone(), raw.clone());
+            std::thread::spawn(move || pool.submit(&raw))
+        };
+        let early = writes.recv_timeout(std::time::Duration::from_millis(300));
+        assert!(early.is_err(), "the admission wrote ({early:?}) before the discard's delete");
+        disk.release.wait();
+        assert!(discard.join().unwrap());
+        assert_eq!(again.join().unwrap().unwrap(), id);
+        assert_eq!((writes.recv().unwrap(), writes.recv().unwrap()), ("delete", "put"));
+        assert_eq!(pool.pending_ids(), vec![id]);
+        assert!(backend.contains(&id).unwrap());
+
+        let restarted = TxMempool::new(MempoolConfig::default()).with_persistence(backend.clone());
+        assert_eq!(restarted.reload_from_disk().restored, 1);
+        assert_eq!(restarted.pending_ids(), vec![id]);
+    }
+
+    /// The other way: the put of an admission held on its way to disk, the
+    /// id let go meanwhile — the discard's delete comes after that put, so
+    /// the id is neither pending nor on disk, and a restart brings it back
+    /// to nothing.
+    #[test]
+    fn a_late_put_of_an_admission_never_revives_a_discard_after_it() {
+        let (disk, writes) = HeldDisk::new();
+        let backend: std::sync::Arc<dyn KvBackend> = disk.clone();
+        let pool = std::sync::Arc::new(TxMempool::new(MempoolConfig::default()).with_persistence(backend.clone()));
+        let raw = signed_tx(1, 600_000);
+        *disk.hold.lock().unwrap() = Some("put");
+        let admit = {
+            let (pool, raw) = (pool.clone(), raw.clone());
+            std::thread::spawn(move || pool.submit(&raw))
+        };
+        disk.entered.wait(); // in memory, its put not yet on disk
+        let id = pool.pending_ids()[0];
+        let discard = {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.discard_pending(&id))
+        };
+        let early = writes.recv_timeout(std::time::Duration::from_millis(300));
+        assert!(early.is_err(), "the discard wrote ({early:?}) before the admission's put");
+        disk.release.wait();
+        assert_eq!(admit.join().unwrap().unwrap(), id);
+        assert!(discard.join().unwrap());
+        assert_eq!((writes.recv().unwrap(), writes.recv().unwrap()), ("put", "delete"));
+        assert!(pool.pending_ids().is_empty());
+        assert!(!backend.contains(&id).unwrap());
+        let restarted = TxMempool::new(MempoolConfig::default()).with_persistence(backend.clone());
+        assert_eq!(restarted.reload_from_disk().scanned, 0);
+    }
+
+    /// A transaction that waited past the pending timeout and has not
+    /// expired is swept out by the next submit — out of memory and off the
+    /// disk, so a restart from the disk does not bring it back; the one
+    /// submitted stays, on disk too (dev/look e201620).
+    #[test]
+    fn the_sweep_of_a_submit_takes_what_timed_out_off_the_disk_too() {
+        let backend: std::sync::Arc<dyn KvBackend> = std::sync::Arc::new(tron_chainbase::MemBackend::new());
+        let config = MempoolConfig { pending_timeout_ms: 1, ..MempoolConfig::default() };
+        let pool = TxMempool::new(config.clone()).with_persistence(backend.clone());
+        let old = pool.submit(&signed_tx(1, 600_000)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let new = pool.submit(&signed_tx(2, 600_000)).unwrap();
+        assert_eq!(pool.pending_ids(), vec![new], "the old one timed out");
+        assert!(!backend.contains(&old).unwrap(), "off the disk with it");
+        assert!(backend.contains(&new).unwrap());
+        let restarted = TxMempool::new(MempoolConfig::default()).with_persistence(backend.clone());
+        let stats = restarted.reload_from_disk();
+        assert_eq!((stats.scanned, stats.restored), (1, 1));
+        assert_eq!(restarted.pending_ids(), vec![new]);
     }
 
     #[test]
@@ -1375,7 +1778,7 @@ mod tests {
         let backend: std::sync::Arc<dyn KvBackend> =
             std::sync::Arc::new(tron_chainbase::MemBackend::new());
         let m = TxMempool::new(MempoolConfig::default())
-            .with_validator(Box::new(|_| Err("fee too low".into())))
+            .with_validator(Box::new(|_: &Admission<'_>| Err("fee too low".into())))
             .with_persistence(backend.clone());
         assert!(m.submit(&signed_tx(1, 60_000)).is_err());
         assert!(backend.scan_all().unwrap().is_empty());
@@ -1390,7 +1793,7 @@ mod tests {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         let m = TxMempool::new(MempoolConfig::default()).with_validator(Box::new(
-            move |_: &Transaction| {
+            move |_: &Admission<'_>| {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },

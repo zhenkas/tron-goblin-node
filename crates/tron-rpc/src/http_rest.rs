@@ -615,18 +615,156 @@ async fn http_get_block_by_limit_next(
         Some(n) => n,
         None => return api_err_str("missing 'endNum'".into()),
     };
-    let result = crate::blocking::run_blocking(|| {
-        methods::get_block_by_limit_next(
-            &Value::Array(vec![Value::Number(start.into()), Value::Number(end.into())]),
-            &state,
-        )
+    // Each block exactly as `getblockbynum` answers it (java's `BlockList`
+    // holds the same block JSON), at most 100 per call like java.
+    const MAX_PAGE: i64 = 100;
+    let blocks: Vec<Value> = crate::blocking::run_blocking(|| {
+        (start.max(0)..end.min(start.saturating_add(MAX_PAGE)))
+            .filter_map(|num| {
+                let id = state.block_index.get(num).ok()?;
+                let block = state.blocks.get(&id).ok()?;
+                Some(format_block_for_http(&id, &block))
+            })
+            .collect()
     });
-    match result {
-        Ok(mut v) => {
-            rewrite_addresses(&mut v, visible);
-            api_ok(v)
+    let mut v = json!({ "block": blocks });
+    rewrite_addresses(&mut v, visible);
+    api_ok(v)
+}
+
+/// Most calls one `/wallet/bulk` may carry.
+pub const MAX_BULK_CALLS: usize = 64;
+/// Largest `/wallet/bulk` request body.
+const MAX_BULK_REQUEST: usize = 1 << 20;
+/// Budget of all answers of one bulk together; a call whose answer would
+/// pass it is answered `response_too_large` on its own.
+const MAX_BULK_ANSWER: usize = 16 << 20;
+/// The read-only wallet methods a bulk may carry (under `/wallet/` or
+/// `/walletsolidity/`). Anything else — a broadcast, a transaction
+/// builder, any call that changes state — is refused per call.
+const BULK_READS: &[&str] = &[
+    "getnowblock",
+    "getblockbynum",
+    "getblockbyid",
+    "getblockbylimitnext",
+    "getblockbylatestnum",
+    "getaccount",
+    "getaccountresource",
+    "getaccountnet",
+    "getavailableunfreezecount",
+    "getcanwithdrawunfreezeamount",
+    "getchainparameters",
+    "listwitnesses",
+    "gettransactionbyid",
+    "gettransactioninfobyid",
+    "triggerconstantcontract",
+    "getcontract",
+    "getcontractinfo",
+    "getdelegatedresource",
+    "getdelegatedresourcev2",
+    "getdelegatedresourceaccountindex",
+    "getdelegatedresourceaccountindexv2",
+    "getcandelegatedmaxsize",
+    "getreward",
+    "getbrokerage",
+    "getnodeinfo",
+    "getnextmaintenancetime",
+    "getbandwidthprices",
+    "getenergyprices",
+];
+
+/// Add `POST /wallet/bulk` to `app`: a JSON list of `{path, body}` wallet
+/// reads, answered as a list in the same order, each item
+/// `{"status": <HTTP status>, "body": <answer>}` exactly as the call would
+/// be answered alone (it runs through `app`, rate limits and gates
+/// included), or `{"status": <code>, "error": <reason>}` when the call
+/// is refused. Calls run one after another. Apply last, to the finished
+/// router.
+pub fn with_bulk(app: Router) -> Router {
+    let inner = app.clone();
+    app.route(
+        "/wallet/bulk",
+        post(
+            move |connect: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
+                  body: axum::body::Bytes| {
+                wallet_bulk(inner.clone(), connect.map(|c| c.0), body)
+            },
+        ),
+    )
+}
+
+async fn wallet_bulk(
+    app: Router,
+    connect: Option<axum::extract::ConnectInfo<SocketAddr>>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    if body.len() > MAX_BULK_REQUEST {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"Error": "bulk too large"})));
+    }
+    let calls = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Array(calls)) if !calls.is_empty() && calls.len() <= MAX_BULK_CALLS => calls,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"Error": format!(
+                    "invalid bulk: a list of 1..={MAX_BULK_CALLS} {{path, body}} calls"
+                )})),
+            )
         }
-        Err(e) => api_err(e),
+    };
+    let mut budget = MAX_BULK_ANSWER;
+    let mut answers = Vec::with_capacity(calls.len());
+    for call in &calls {
+        let answer = bulk_call(&app, connect, call).await;
+        let size = serde_json::to_vec(&answer).map_or(usize::MAX, |b| b.len());
+        if size > budget {
+            answers.push(json!({"status": 413, "error": "response_too_large"}));
+        } else {
+            budget -= size;
+            answers.push(answer);
+        }
+    }
+    (StatusCode::OK, Json(Value::Array(answers)))
+}
+
+async fn bulk_call(
+    app: &Router,
+    connect: Option<axum::extract::ConnectInfo<SocketAddr>>,
+    call: &Value,
+) -> Value {
+    use tower::ServiceExt as _;
+    let Some(path) = call.get("path").and_then(Value::as_str) else {
+        return json!({"status": 400, "error": "invalid_call"});
+    };
+    let read = path
+        .strip_prefix("/wallet/")
+        .or_else(|| path.strip_prefix("/walletsolidity/"))
+        .is_some_and(|method| BULK_READS.contains(&method));
+    if !read {
+        return json!({"status": 403, "error": "not_allowed_in_bulk"});
+    }
+    let body = call.get("body").cloned().unwrap_or_else(|| json!({}));
+    let mut request = match axum::http::Request::post(path)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap_or_default()))
+    {
+        Ok(request) => request,
+        Err(_) => return json!({"status": 400, "error": "invalid_call"}),
+    };
+    if let Some(connect) = connect {
+        request.extensions_mut().insert(connect);
+    }
+    let response = match app.clone().oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    let status = response.status().as_u16();
+    match axum::body::to_bytes(response.into_body(), MAX_BULK_ANSWER).await {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(answer) => json!({"status": status, "body": answer}),
+            Err(_) => json!({"status": status, "text": String::from_utf8_lossy(&bytes)}),
+        },
+        Err(_) => json!({"status": 413, "error": "response_too_large"}),
     }
 }
 

@@ -62,6 +62,10 @@ pub enum PermissionError {
     PostQuantum(&'static str),
     #[error("couldn't decode owner from contract: {0}")]
     DecodeOwner(&'static str),
+    /// The owner's account could not be read (the store failed or its row
+    /// does not decode): a failure of the store, not of the transaction.
+    #[error("store error: {0}")]
+    Store(String),
 }
 
 /// Run the full permission/multi-sig check against a transaction. The
@@ -150,7 +154,7 @@ fn check_transaction_permission_inner(
     // === 2. Pick the active permission. ===
     let permission = match accounts
         .get(&owner)
-        .map_err(|_| PermissionError::OwnerAccountMissing)?
+        .map_err(|e| PermissionError::Store(e.to_string()))?
     {
         Some(account) => resolve_permission(&account, contract.permission_id, &owner)?,
         // java `TransactionCapsule.validateSignature`
@@ -389,7 +393,7 @@ fn compute_sign_weight_inner(
     let owner = extract_owner_address(contract, contract_type)?;
     let account = accounts
         .get(&owner)
-        .map_err(|_| PermissionError::OwnerAccountMissing)?
+        .map_err(|e| PermissionError::Store(e.to_string()))?
         .ok_or(PermissionError::OwnerAccountMissing)?;
     let permission = resolve_permission(&account, contract.permission_id, &owner)?;
 

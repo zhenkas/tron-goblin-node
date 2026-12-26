@@ -27,6 +27,61 @@ pub struct MempoolEntry {
     pub received_at_ms: i64,
 }
 
+/// Why a transaction was refused before it was taken in, by the codes of
+/// java-tron's `Return.response_code`: what a wallet and an operator decide
+/// by. The contract of this node's RPC, typed where the refusal is made —
+/// never read out of a message's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalCode {
+    /// No signature, one that recovers no key, or signers the owner's
+    /// permission does not let act (`SIGERROR`).
+    Signature,
+    /// Already held, or included a moment ago (`DUP_TRANSACTION_ERROR`):
+    /// the same transaction is on its way, nothing of this sending is new.
+    Duplicate,
+    /// Its reference block is not one of this chain (`TAPOS_ERROR`).
+    Tapos,
+    /// Expired, or expiring too far ahead (`TRANSACTION_EXPIRATION_ERROR`).
+    Expiration,
+    /// Larger than a transaction may be (`TOO_BIG_TRANSACTION_ERROR`).
+    TooBig,
+    /// The pool is full for now (`SERVER_BUSY`): the same may be sent again.
+    Busy,
+    /// The contract's own checks refuse it in the state of the head
+    /// (`CONTRACT_VALIDATE_ERROR`): a balance, an owner, a parameter.
+    ContractValidate,
+    /// Anything else (`OTHER_ERROR`).
+    Other,
+}
+impl RefusalCode {
+    /// The name java-tron gives the code over HTTP.
+    pub fn java_name(self) -> &'static str {
+        match self {
+            Self::Signature => "SIGERROR",
+            Self::Duplicate => "DUP_TRANSACTION_ERROR",
+            Self::Tapos => "TAPOS_ERROR",
+            Self::Expiration => "TRANSACTION_EXPIRATION_ERROR",
+            Self::TooBig => "TOO_BIG_TRANSACTION_ERROR",
+            Self::Busy => "SERVER_BUSY",
+            Self::ContractValidate => "CONTRACT_VALIDATE_ERROR",
+            Self::Other => "OTHER_ERROR",
+        }
+    }
+    /// Its number in `Return.response_code` (api.proto), for gRPC.
+    pub fn java_number(self) -> i32 {
+        match self {
+            Self::Signature => 1,
+            Self::ContractValidate => 2,
+            Self::Duplicate => 5,
+            Self::Tapos => 6,
+            Self::TooBig => 7,
+            Self::Expiration => 8,
+            Self::Busy => 9,
+            Self::Other => 20,
+        }
+    }
+}
+
 /// Outcome of a `submit` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitOutcome {
@@ -34,10 +89,9 @@ pub enum SubmitOutcome {
     /// configured) queued for P2P propagation. Returns the canonical
     /// 32-byte transaction id.
     Accepted([u8; 32]),
-    /// Rejected for a structural reason (decode failure, signature
-    /// invalid, gas too low, etc.). The string is the reason wallets
-    /// see in the JSON-RPC error message.
-    Rejected(String),
+    /// Refused before it was taken in: the code says why, the reason is
+    /// the text wallets see.
+    Rejected { code: RefusalCode, reason: String },
     /// The node has no mempool/broadcast layer configured. Distinct
     /// from `Rejected` so wallets know to retry against a different
     /// node rather than re-encode the same transaction.
@@ -92,7 +146,7 @@ impl InMemoryMempool {
 impl Mempool for InMemoryMempool {
     fn submit_tron(&self, raw: &[u8]) -> SubmitOutcome {
         if raw.is_empty() {
-            return SubmitOutcome::Rejected("empty payload".into());
+            return SubmitOutcome::Rejected { code: RefusalCode::Other, reason: "empty payload".into() };
         }
         let tx_id = tron_crypto::hash::sha256(raw);
         self.pending.lock().unwrap().push(raw.to_vec());

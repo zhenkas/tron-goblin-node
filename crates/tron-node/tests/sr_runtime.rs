@@ -342,6 +342,7 @@ async fn produced_block_evicts_its_txs_from_the_mempool() {
     dp.save_latest_block_header_timestamp(now - 10_000);
     dp.save_genesis_block_timestamp(now - 1_000_000_000);
 
+    let blocks = blocks_be.clone();
     let runtime = build_runtime(
         &state,
         blocks_be,
@@ -363,8 +364,13 @@ async fn produced_block_evicts_its_txs_from_the_mempool() {
     };
     let mut any_value = Vec::new();
     transfer.encode(&mut any_value).unwrap();
+    // A reference to block 1 (TAPOS), as a wallet makes it: the producer
+    // lets a transaction of another chain go.
+    let head = dp.latest_block_header_hash().unwrap().unwrap();
     let mut tx = Transaction {
         raw_data: Some(TxRaw {
+            ref_block_bytes: vec![0, 1],
+            ref_block_hash: head[8..16].to_vec(),
             contract: vec![TxContract {
                 r#type: ContractType::TransferContract as i32,
                 parameter: Some(prost_types::Any {
@@ -388,11 +394,15 @@ async fn produced_block_evicts_its_txs_from_the_mempool() {
     assert_eq!(mempool.pending_count(), 1);
 
     // Produce.
-    let _ = runtime
+    let notice = runtime
         .try_produce_for_test(i64::MIN)
-        .expect("try_produce");
+        .expect("try_produce")
+        .expect("a block");
+    let block = BlockStore::new(blocks).get(&notice.block_id).expect("the block");
+    assert_eq!(block.transactions, vec![tx], "the transfer is in the block");
     // Tx should be gone from the mempool.
     assert!(mempool.get(&tx_id).is_none(), "tx removed after inclusion");
+    assert!(mempool.is_recently_included(&tx_id), "marked as included");
     assert_eq!(mempool.pending_count(), 0);
     // Defensive: verify the test wasn't trivially passing because of
     // some other eviction path — produce a tx not included.

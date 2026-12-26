@@ -2372,3 +2372,53 @@ fn failed_deploy_leaves_no_rows_of_the_contract_its_constructor_created() {
         "no code row may remain"
     );
 }
+
+/// Block production's trial run keeps a paid VM revert in the block with
+/// its charges — java packs a reverted call — rather than filtering it as a
+/// failure; the trial writes nothing, and the block it selects applies
+/// with the same outcome and receipt.
+#[test]
+fn a_paid_revert_stays_in_the_selected_block_with_its_charges() {
+    let state = build_state();
+    let (caller_priv, caller) = caller_keypair(0xa7);
+    let contract = addr_with_byte(0xc7);
+    // SSTORE(0, 0x42); REVERT(0, 0).
+    install_contract(&state, contract, &[0x60, 0x42, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+    let accounts = AccountStore::new(state.accounts.clone());
+    accounts
+        .put(&Address::from_raw(caller), &Account { address: caller.to_vec(), balance: 1_000_000_000, ..Default::default() })
+        .unwrap();
+    let tx = trigger_tx(&caller_priv, caller, contract);
+    let dump = |s: &StateBackends| (s.accounts.scan_all().unwrap(), s.storage_row.as_ref().unwrap().scan_all().unwrap());
+    let before = dump(&state);
+    let draft = tron_executor::BlockDraft {
+        parent: BlockId::from_raw([0u8; 32]),
+        number: 1,
+        timestamp_ms: 1_700_000_000_000,
+        witness_address: addr_with_byte(0x77).to_vec(),
+        version: 28,
+    };
+    let limits = tron_executor::SelectionLimits { max_transactions: 10, empty_block_size: 200, deadline: None };
+    let selection = tron_executor::select_transactions(
+        &state,
+        &draft,
+        std::slice::from_ref(&tx),
+        limits,
+        &ExecConfig::unsigned(),
+        &|_| tron_executor::Gate::Pass,
+    )
+    .unwrap();
+    assert_eq!(selection.kept, vec![0], "a paid revert is kept: {:?}", selection.dropped);
+    let tried = &selection.results[0];
+    assert!(matches!(tried.outcome, TxOutcome::ExecutionFailed(_)), "{:?}", tried.outcome);
+    assert_eq!(tried.receipt.result, tron_proto::transaction::result::ContractResult::Revert as i32);
+    assert_eq!(dump(&state), before, "the trial wrote nothing");
+
+    let report = apply_unsigned(&state, &make_block(1, [0u8; 32], vec![tx]), None).unwrap();
+    let applied = &report.tx_results[0];
+    assert_eq!((&applied.outcome, applied.receipt.result), (&tried.outcome, tried.receipt.result));
+    assert_eq!(applied.receipt.energy_fee, tried.receipt.energy_fee);
+    assert!(applied.receipt.energy_fee > 0, "the revert was charged");
+    let paid = accounts.get(&Address::from_raw(caller)).unwrap().unwrap().balance;
+    assert!(paid < 1_000_000_000);
+}

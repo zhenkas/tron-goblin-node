@@ -121,6 +121,17 @@ pub enum StoreError {
     Backend(String),
 }
 
+impl StoreError {
+    /// The store itself failed: the backend could not be asked, or a row it
+    /// holds does not decode or has the wrong length. A correct store never
+    /// gives one, whatever a transaction asks of it — unlike an absent item
+    /// or a key of the wrong length, which a transaction's own bytes can
+    /// bring about.
+    pub fn is_store_failure(&self) -> bool {
+        matches!(self, Self::Backend(_) | Self::Decode(_) | Self::InvalidValueLength { .. })
+    }
+}
+
 impl From<prost::DecodeError> for StoreError {
     fn from(e: prost::DecodeError) -> Self {
         Self::Decode(e.to_string())

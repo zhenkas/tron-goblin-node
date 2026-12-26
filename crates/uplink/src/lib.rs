@@ -11,11 +11,19 @@
 //!   reader ── 127.0.0.1:P ──▶ its own listener ◀══ TLS ══ node ──▶ 127.0.0.1:Q
 //! ```
 //!
-//! Every connection is made by the node. There is one control connection;
-//! for each use of a loopback port the listener asks over it for a stream
-//! (`open <id> <service>`), and the node answers by dialing once more and
-//! tying that connection to its local endpoint. No multiplexing: one use,
-//! one TCP connection each way, so back-pressure is TCP's own.
+//! Every connection is made by the node. There is one control connection,
+//! and the node keeps a few spare connections dialed in advance (`spare`):
+//! a use of a loopback port takes a spare and names the service on it
+//! (`use <service>`), so it does not wait for a TCP and TLS handshake across
+//! the network. Only when no spare is left does the listener ask over the
+//! control connection for a stream (`open <id> <service>`), and the node
+//! answers by dialing once more. Either way the connection is tied to the
+//! node's local endpoint. No multiplexing: one use, one TCP connection each
+//! way, so back-pressure is TCP's own. An idle spare is replaced after
+//! [`SPARE_LIFE`], so one silently lost on the way is never handed out.
+//!
+//! The link is dialed only once the lent endpoints accept connections, so a
+//! node that is still starting does not refuse the reader's first uses.
 //!
 //! Each end holds a certificate with its key and a copy of the other end's
 //! certificate, and talks to nobody else: the TLS handshake fails for a peer
@@ -55,6 +63,24 @@ const MAX_LINE: usize = 256;
 const MAX_STREAMS: usize = 256;
 /// Callers still inside the handshake.
 const MAX_UNPROVEN: usize = 32;
+/// Connections the node keeps dialed in advance for the next uses.
+const SPARES: usize = 4;
+/// Spares the listener keeps at most; more are closed.
+const MAX_SPARES: usize = 16;
+/// An unused spare is closed by the node and dialed anew after this long.
+const SPARE_LIFE: Duration = Duration::from_secs(60);
+/// The listener hands out only spares younger than this, well inside
+/// [`SPARE_LIFE`], so it never writes into one the node is closing.
+const SPARE_TRUST: Duration = Duration::from_secs(45);
+/// A spare that could not be dialed is tried again after this pause.
+const SPARE_RETRY: Duration = Duration::from_secs(1);
+const SPARE_RETRY_MAX: Duration = Duration::from_secs(60);
+/// A lent endpoint that refuses (the node still starting) is tried again
+/// this often, for up to [`HELLO_TIMEOUT`].
+const LOCAL_RETRY: Duration = Duration::from_millis(200);
+/// Before the first dial, how long to wait for the lent endpoints to accept;
+/// after that the link is dialed anyway.
+const SERVICES_WAIT: Duration = Duration::from_secs(120);
 
 /// Where each end says what happened to the link; one line per event.
 pub type Report = Arc<dyn Fn(&str) + Send + Sync>;
@@ -221,6 +247,16 @@ impl Dialer {
         self.connected.store(true, Ordering::Relaxed);
         let names = self.services.keys().map(String::as_str).collect::<Vec<_>>().join(",");
         (self.report)(&format!("uplink connected to {} lending {names}", self.server));
+        // The spares live as long as this control connection; dropping the
+        // guard stops them (a spare already in use goes on in its own task).
+        let _spares = Spares(
+            (0..SPARES)
+                .map(|_| {
+                    let this = self.clone();
+                    tokio::spawn(async move { this.keep_spare().await })
+                })
+                .collect(),
+        );
         let (failed_tx, mut failed) = mpsc::channel::<u64>(64);
         loop {
             tokio::select! {
@@ -250,24 +286,115 @@ impl Dialer {
         }
     }
 
-    async fn stream(&self, id: u64, service: &str) -> io::Result<()> {
-        let target = self
+    /// A place for one more stream and a connection to the named local endpoint.
+    async fn local(&self, service: &str) -> io::Result<(tokio::sync::OwnedSemaphorePermit, TcpStream)> {
+        let target = *self
             .services
             .get(service)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such service here"))?;
         let Ok(place) = self.streams.clone().try_acquire_owned() else {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many streams"));
         };
-        let local = timeout(HELLO_TIMEOUT, TcpStream::connect(target))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local endpoint timed out"))??;
-        local.set_nodelay(true)?;
+        let local = connect_local(target).await?;
+        Ok((place, local))
+    }
+
+    async fn stream(&self, id: u64, service: &str) -> io::Result<()> {
+        let (place, local) = self.local(service).await?;
         let remote = self.dial(&format!("stream {id}")).await?;
         tokio::spawn(async move {
             pipe(local, remote).await;
             drop(place);
         });
         Ok(())
+    }
+
+    /// Keeps one spare connection dialed, for as long as the task lives.
+    /// Failures in a row lengthen the pause up to [`SPARE_RETRY_MAX`]: a
+    /// listener of an older build closes spares at once and must not be
+    /// dialed several times a second.
+    async fn keep_spare(self: Arc<Self>) {
+        let mut failures: u32 = 0;
+        loop {
+            match self.spare().await {
+                Ok(()) => failures = 0,
+                Err(_) => {
+                    failures = failures.saturating_add(1);
+                    tokio::time::sleep((SPARE_RETRY * failures).min(SPARE_RETRY_MAX)).await;
+                }
+            }
+        }
+    }
+
+    /// One spare: dialed, then either used for the service the listener
+    /// names, or closed unused after [`SPARE_LIFE`] (`Ok` in both cases, and
+    /// the next is dialed at once).
+    async fn spare(&self) -> io::Result<()> {
+        let mut remote = self.dial("spare").await?;
+        let line = match timeout(SPARE_LIFE, read_line(&mut remote)).await {
+            Err(_) => {
+                let _ = remote.shutdown().await;
+                return Ok(());
+            }
+            Ok(line) => line?,
+        };
+        let Some(service) = line.strip_prefix("use ") else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a use of a spare"));
+        };
+        match self.local(service).await {
+            Ok((place, local)) => {
+                tokio::spawn(async move {
+                    pipe(local, remote).await;
+                    drop(place);
+                });
+            }
+            Err(error) => {
+                // The reader sees its connection closed, as with a failed open.
+                (self.report)(&format!("uplink stream for {service} not opened: {error}"));
+                let _ = remote.shutdown().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every lent endpoint accepts a connection now.
+    async fn services_up(&self) -> bool {
+        for target in self.services.values() {
+            if timeout(LOCAL_RETRY, TcpStream::connect(target)).await.map_or(true, |r| r.is_err()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Stops the spare tasks of one control connection when dropped.
+struct Spares(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// Connects to a lent endpoint; one that refuses (still starting) is tried
+/// again every [`LOCAL_RETRY`] for up to [`HELLO_TIMEOUT`].
+async fn connect_local(target: SocketAddr) -> io::Result<TcpStream> {
+    let started = tokio::time::Instant::now();
+    loop {
+        match timeout(HELLO_TIMEOUT, TcpStream::connect(target)).await {
+            Ok(Ok(local)) => {
+                local.set_nodelay(true)?;
+                return Ok(local);
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused && started.elapsed() + LOCAL_RETRY < HELLO_TIMEOUT => {
+                tokio::time::sleep(LOCAL_RETRY).await;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "local endpoint timed out")),
+        }
     }
 }
 
@@ -283,6 +410,13 @@ pub async fn dial_forever(config: DialConfig, report: Report) {
             return;
         }
     };
+    // A node still starting has not opened its endpoints yet: the reader's
+    // first uses would be refused. Wait for them, but not forever: a service
+    // that never comes up must not keep the others from being lent.
+    let waited = tokio::time::Instant::now();
+    while waited.elapsed() < SERVICES_WAIT && !dialer.services_up().await {
+        tokio::time::sleep(LOCAL_RETRY).await;
+    }
     // One line per change of state, not one per redial: the same failure
     // repeating every five seconds says nothing new.
     let mut last_failure: Option<io::ErrorKind> = None;
@@ -310,6 +444,17 @@ struct Shared {
     control: Option<(u64, mpsc::Sender<String>)>,
     /// Uses of a loopback port waiting for the node's stream, by request id.
     waiting: HashMap<u64, oneshot::Sender<Tls>>,
+    /// Connections the node dialed in advance, oldest first, with the time
+    /// each arrived.
+    spares: Vec<(tokio::time::Instant, Tls)>,
+}
+
+impl Shared {
+    /// The youngest spare still within [`SPARE_TRUST`]; older ones are closed.
+    fn take_spare(&mut self) -> Option<Tls> {
+        self.spares.retain(|(arrived, _)| arrived.elapsed() < SPARE_TRUST);
+        self.spares.pop().map(|(_, spare)| spare)
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -322,7 +467,15 @@ fn next_id() -> u64 {
 pub struct Listener {
     pub listen: SocketAddr,
     pub services: BTreeMap<String, SocketAddr>,
+    shared: Arc<Mutex<Shared>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Connections the node has dialed in advance and that wait for a use.
+    pub fn spares(&self) -> usize {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).spares.len()
+    }
 }
 
 impl Drop for Listener {
@@ -353,8 +506,8 @@ pub async fn listen(config: ListenConfig, report: Report) -> Result<Listener, Up
     }
     let listener = TcpListener::bind(config.listen).await.map_err(io_error(format!("listen on {}", config.listen)))?;
     let listen = listener.local_addr().map_err(io_error("local address"))?;
-    tasks.push(tokio::spawn(admit(listener, tls, shared, report)));
-    Ok(Listener { listen, services, tasks })
+    tasks.push(tokio::spawn(admit(listener, tls, shared.clone(), report)));
+    Ok(Listener { listen, services, shared, tasks })
 }
 
 /// Loopback side: every use gets a stream from the node, or is closed at
@@ -370,6 +523,20 @@ async fn offer(listener: TcpListener, service: String, shared: Arc<Mutex<Shared>
         tokio::spawn(async move {
             let _place = place;
             let _ = reader.set_nodelay(true);
+            // A spare first: no handshake to wait for. One that cannot be
+            // written to is dead; the next is tried, then the slow way.
+            loop {
+                let spare = shared.lock().unwrap_or_else(|e| e.into_inner()).take_spare();
+                let Some(mut spare) = spare else { break };
+                let named = async {
+                    spare.write_all(format!("use {service}\n").as_bytes()).await?;
+                    spare.flush().await
+                };
+                if named.await.is_ok() {
+                    pipe(reader, spare).await;
+                    return;
+                }
+            }
             let id = next_id();
             let (arrived, arrival) = oneshot::channel();
             let control = {
@@ -418,6 +585,14 @@ async fn admit(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Mutex<Shared
             }
             match (words.next(), words.next(), words.next()) {
                 (Some("control"), None, None) => control(stream, peer, shared, report).await,
+                (Some("spare"), None, None) => {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    // Kept only while the node's control connection is up, and
+                    // never more than a few; anything else is closed by the drop.
+                    if state.control.is_some() && state.spares.len() < MAX_SPARES {
+                        state.spares.push((tokio::time::Instant::now(), stream));
+                    }
+                }
                 (Some("stream"), Some(id), None) => {
                     let Ok(id) = id.parse::<u64>() else { return };
                     let waiting = shared.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&id);
@@ -467,6 +642,7 @@ async fn control(stream: Tls, peer: SocketAddr, shared: Arc<Mutex<Shared>>, repo
         if state.control.as_ref().is_some_and(|(holder, _)| *holder == me) {
             state.control = None;
             state.waiting.clear();
+            state.spares.clear();
         }
     }
     report(&format!("node from {peer} disconnected: {why}"));
@@ -595,7 +771,11 @@ AYeFfItMhtugrM1pnl2bqdawHBOVvcNsO6qMtMwwcGfwLYG+FhLwmZll
 
     /// Stands for the node's local endpoint: sends back what it gets, in capitals.
     async fn shouting_endpoint() -> SocketAddr {
-        let listener = TcpListener::bind(any()).await.unwrap();
+        shouting_endpoint_at(any()).await
+    }
+
+    async fn shouting_endpoint_at(at: SocketAddr) -> SocketAddr {
+        let listener = TcpListener::bind(at).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -727,6 +907,68 @@ AYeFfItMhtugrM1pnl2bqdawHBOVvcNsO6qMtMwwcGfwLYG+FhLwmZll
         assert_eq!(ask_until_served(offered, b"two").await, b"TWO");
         second.abort();
         assert!(said.lock().unwrap().iter().filter(|line| line.starts_with("node connected")).count() >= 2);
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uses_take_connections_the_node_dialed_in_advance_and_the_node_dials_new_ones() {
+        let files = Files::new("spares");
+        let listener = listener(&files, quiet()).await;
+        let offered = listener.services["echo"];
+        let endpoint = shouting_endpoint().await;
+        let link = tokio::spawn(dial_forever(node(&files, &listener, endpoint, "node", "listener.pem"), quiet()));
+        assert_eq!(ask_until_served(offered, b"first").await, b"FIRST");
+        until("all spares dialed", || listener.spares() == SPARES).await;
+        // Fewer uses than spares: every one is served from a spare, none asked for.
+        let uses: Vec<_> = (0..SPARES - 1)
+            .map(|i| tokio::spawn(async move {
+                let mut stream = TcpStream::connect(offered).await.unwrap();
+                stream.write_all(format!("spare {i}").as_bytes()).await.unwrap();
+                let mut answer = [0u8; 7];
+                stream.read_exact(&mut answer).await.unwrap();
+                (stream, answer)
+            }))
+            .collect();
+        let mut open = Vec::new();
+        for (i, used) in uses.into_iter().enumerate() {
+            let (stream, answer) = used.await.unwrap();
+            assert_eq!(&answer, format!("SPARE {i}").as_bytes());
+            open.push(stream);
+        }
+        // While those connections stay open, the node has already dialed new spares.
+        until("spares made up again", || listener.spares() == SPARES).await;
+        drop(open);
+        link.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_link_is_dialed_once_the_lent_endpoint_accepts() {
+        let files = Files::new("starting");
+        let (report, said) = noted();
+        let listener = listener(&files, report).await;
+        let offered = listener.services["echo"];
+        // An address that nothing listens on yet: the node is still starting.
+        let place = TcpListener::bind(any()).await.unwrap();
+        let endpoint = place.local_addr().unwrap();
+        drop(place);
+        let link = tokio::spawn(dial_forever(node(&files, &listener, endpoint, "node", "listener.pem"), quiet()));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(said.lock().unwrap().is_empty(), "dialed before the endpoint was up: {:?}", said.lock().unwrap());
+        assert_eq!(ask(offered, b"early").await, None);
+        shouting_endpoint_at(endpoint).await;
+        until("the node connected", || !said.lock().unwrap().is_empty()).await;
+        // The first use after the link is up is served.
+        assert_eq!(ask(offered, b"in time").await.as_deref(), Some(&b"IN TIME"[..]));
+        link.abort();
     }
 
     #[test]

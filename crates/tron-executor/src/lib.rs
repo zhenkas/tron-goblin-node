@@ -42,6 +42,10 @@ pub mod resource;
 pub mod watchdog;
 
 pub use pipeline::ApplyPipeline;
+pub mod select;
+pub use select::{
+    select_transactions, BlockDraft, Dropped, Gate, SelectError, Selection, SelectionLimits,
+};
 
 use std::sync::Arc;
 
@@ -2743,6 +2747,69 @@ fn execute_block_logic(
         })
         .collect();
 
+    let BlockFrame { now_slot, head_block_time_ms, beneficiary: block_beneficiary, .. } =
+        block_prologue(state, raw)?;
+    let tx_results: Vec<TxResult> = if config.parallel_exec {
+        crate::parallel::execute_block_parallel(
+            state,
+            &block.transactions,
+            config,
+            raw.number,
+            block_timestamp_ms,
+            block_beneficiary,
+            now_slot,
+            head_block_time_ms,
+            &precomputed_signers,
+            original_wire,
+        )
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        block
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(i, tx)| {
+                execute_one_tx(
+                    state,
+                    tx,
+                    config,
+                    raw.number,
+                    block_timestamp_ms,
+                    block_beneficiary,
+                    now_slot,
+                    head_block_time_ms,
+                    &precomputed_signers[i],
+                    original_wire.and_then(|s| s.get(i).copied()),
+                )
+            })
+            .collect()
+    });
+
+    block_epilogue(state, block, block_id, tx_results, config)
+}
+
+/// What every transaction of one block is executed with, fixed for the
+/// whole block: its number and time, its producer as the VM's coinbase,
+/// the bandwidth-recovery slot and the parent's time (the expiration
+/// frame), as [`block_prologue`] reads them before the first transaction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockFrame {
+    pub(crate) number: i64,
+    pub(crate) timestamp_ms: i64,
+    pub(crate) beneficiary: [u8; 20],
+    pub(crate) now_slot: i64,
+    pub(crate) head_block_time_ms: i64,
+}
+
+/// The block's own step before its first transaction (the parent's hash
+/// into the TIP-2935 history), and the frame its transactions run in.
+/// One body for applying a block and for trying candidates for one.
+pub(crate) fn block_prologue(
+    state: &StateBackends,
+    raw: &tron_proto::block_header::Raw,
+) -> Result<BlockFrame, BlockExecError> {
     // TIP-2935: the parent hash lands in `BlockHashHistory` storage before any
     // transaction runs (java `HistoryBlockHashUtil.write` in `processBlock`).
     {
@@ -2804,44 +2871,27 @@ fn execute_block_logic(
         }
         b
     };
-    let tx_results: Vec<TxResult> = if config.parallel_exec {
-        crate::parallel::execute_block_parallel(
-            state,
-            &block.transactions,
-            config,
-            raw.number,
-            block_timestamp_ms,
-            block_beneficiary,
-            now_slot,
-            head_block_time_ms,
-            &precomputed_signers,
-            original_wire,
-        )
-    } else {
-        None
-    }
-    .unwrap_or_else(|| {
-        block
-            .transactions
-            .iter()
-            .enumerate()
-            .map(|(i, tx)| {
-                execute_one_tx(
-                    state,
-                    tx,
-                    config,
-                    raw.number,
-                    block_timestamp_ms,
-                    block_beneficiary,
-                    now_slot,
-                    head_block_time_ms,
-                    &precomputed_signers[i],
-                    original_wire.and_then(|s| s.get(i).copied()),
-                )
-            })
-            .collect()
-    });
+    Ok(BlockFrame {
+        number: raw.number,
+        timestamp_ms: raw.timestamp,
+        beneficiary: block_beneficiary,
+        now_slot,
+        head_block_time_ms,
+    })
+}
 
+/// The block's own steps after its last transaction: the contractRet
+/// tripwire, the head pointer, adaptive energy, witness counters and
+/// rewards, maintenance, the account state root, the fork statistics.
+/// One body for applying a block and for trying candidates for one.
+pub(crate) fn block_epilogue(
+    state: &StateBackends,
+    block: &Block,
+    block_id: BlockId,
+    tx_results: Vec<TxResult>,
+    config: &ExecConfig,
+) -> Result<BlockExecutionReport, BlockExecError> {
+    let raw = block.block_header.as_ref().and_then(|h| h.raw_data.as_ref()).ok_or(BlockExecError::NoHeader)?;
     // === 2c. contractRet tripwire (silent-divergence guard) ===
     //
     // Compare each VM tx's computed result against the block's stored
@@ -4056,12 +4106,15 @@ fn execute_one_tx_isolated(
             &tx_id,
         ) {
             iso.revert();
-            return TxResult {
-                tx_id,
-                contract_type: Some(ty),
-                outcome: TxOutcome::Invalid(ActuatorError::PermissionDenied(e.to_string())),
-                            ..TxResult::empty()
+            // The owner's account could not be read: the store's failure,
+            // typed apart; every other refusal as before.
+            let outcome = match e {
+                tron_actuator::permission::PermissionError::Store(e) => {
+                    TxOutcome::Invalid(ActuatorError::Storage(e))
+                }
+                e => TxOutcome::Invalid(ActuatorError::PermissionDenied(e.to_string())),
             };
+            return TxResult { tx_id, contract_type: Some(ty), outcome, ..TxResult::empty() };
         }
     }
 
@@ -4117,9 +4170,9 @@ fn execute_one_tx_isolated(
                     return TxResult {
                         tx_id,
                         contract_type: Some(ty),
-                        outcome: TxOutcome::Invalid(ActuatorError::PermissionDenied(format!(
-                            "bandwidth: {e}"
-                        ))),
+                        outcome: refused_before_contract(e.store_failure(), || {
+                            ActuatorError::PermissionDenied(format!("bandwidth: {e}"))
+                        }),
                         ..TxResult::empty()
                     };
                 }
@@ -4144,9 +4197,9 @@ fn execute_one_tx_isolated(
                 return TxResult {
                     tx_id,
                     contract_type: Some(ty),
-                    outcome: TxOutcome::Invalid(ActuatorError::PermissionDenied(format!(
-                        "multi-sign fee: {msg}"
-                    ))),
+                    outcome: refused_before_contract(msg.store_failure(), || {
+                        ActuatorError::PermissionDenied(format!("multi-sign fee: {msg}"))
+                    }),
                     ..TxResult::empty()
                 };
             }
@@ -4162,9 +4215,9 @@ fn execute_one_tx_isolated(
                     return TxResult {
                         tx_id,
                         contract_type: Some(ty),
-                        outcome: TxOutcome::Invalid(ActuatorError::PermissionDenied(format!(
-                            "memo fee: {msg}"
-                        ))),
+                        outcome: refused_before_contract(msg.store_failure(), || {
+                            ActuatorError::PermissionDenied(format!("memo fee: {msg}"))
+                        }),
                         ..TxResult::empty()
                     };
                 }
@@ -5330,23 +5383,54 @@ pub fn charge_flat_fee(
     contract: &tron_proto::transaction::Contract,
     ty: ContractType,
     fee: i64,
-) -> Result<i64, String> {
+) -> Result<i64, FlatFeeError> {
     let Ok(owner) = extract_owner_for_bandwidth(contract, ty) else {
         return Ok(0);
     };
-    let Some(mut account) = accounts.get(&owner).map_err(|e| e.to_string())? else {
+    let Some(mut account) = accounts.get(&owner)? else {
         return Ok(0);
     };
     if account.balance < fee {
-        return Err(format!(
-            "account balance {} cannot cover the {} sun fee",
-            account.balance, fee
-        ));
+        return Err(FlatFeeError::Insufficient { balance: account.balance, fee });
     }
     account.balance -= fee;
-    accounts.put(&owner, &account).map_err(|e| e.to_string())?;
-    bandwidth::dispose_fee(&accounts, dyn_props, fee).map_err(|e| e.to_string())?;
+    accounts.put(&owner, &account)?;
+    bandwidth::dispose_fee(&accounts, dyn_props, fee)?;
     Ok(fee)
+}
+
+/// Why a flat fee could not be charged: the owner cannot pay, or a store
+/// read or write failed. The texts are the ones told before it was typed.
+#[derive(Debug, thiserror::Error)]
+pub enum FlatFeeError {
+    #[error("account balance {balance} cannot cover the {fee} sun fee")]
+    Insufficient { balance: i64, fee: i64 },
+    #[error(transparent)]
+    Store(#[from] tron_chainbase::StoreError),
+}
+
+impl FlatFeeError {
+    /// A failure of the store, not of the transaction.
+    pub fn store_failure(&self) -> Option<&tron_chainbase::StoreError> {
+        match self {
+            Self::Store(e) if e.is_store_failure() => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The outcome of a transaction the executor refuses before its contract
+/// runs: [`ActuatorError::Storage`] when a store failed, so a caller that
+/// must not take that for the transaction's fault (the producer's trial)
+/// can tell; else the refusal `otherwise` gives, as before.
+fn refused_before_contract(
+    store: Option<&tron_chainbase::StoreError>,
+    otherwise: impl FnOnce() -> ActuatorError,
+) -> TxOutcome {
+    match store {
+        Some(e) => TxOutcome::Invalid(ActuatorError::Storage(e.to_string())),
+        None => TxOutcome::Invalid(otherwise()),
+    }
 }
 
 fn extract_owner_for_bandwidth(

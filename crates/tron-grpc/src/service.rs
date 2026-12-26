@@ -993,9 +993,9 @@ impl Wallet for WalletService {
                 code: r#return::ResponseCode::Success as i32,
                 message: Vec::new(),
             })),
-            tron_rpc::SubmitOutcome::Rejected(reason) => Ok(Response::new(Return {
+            tron_rpc::SubmitOutcome::Rejected { code, reason } => Ok(Response::new(Return {
                 result: false,
-                code: r#return::ResponseCode::OtherError as i32,
+                code: code.java_number(),
                 message: reason.into_bytes(),
             })),
             tron_rpc::SubmitOutcome::Unsupported => Ok(Response::new(Return {
