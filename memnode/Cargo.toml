@@ -1,0 +1,50 @@
+[workspace]
+
+[package]
+name = "memnode"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The node's own block execution over in-memory stores: a chain for unit tests of contracts and services."
+
+[dependencies]
+tron-executor = { path = "../crates/tron-executor" }
+# Its private-network marker alone: a chain that begins at block 0 with today's
+# rule of a fee limit's Energy (PRIVATE_PROTOCOL_VERSION in lib.rs).
+tron-chainbase = { path = "../crates/tron-chainbase", features = ["private-network"] }
+tron-proto = { path = "../crates/tron-proto" }
+tron-types = { path = "../crates/tron-types" }
+tron-crypto = { path = "../crates/tron-crypto" }
+# The node itself, for the two functions that turn an executed block into
+# what an indexer is given: the tests read the block the node would send.
+tron-node = { path = "../crates/tron-node" }
+tron-grpc = { path = "../crates/tron-grpc" }
+tron-rpc = { path = "../crates/tron-rpc" }
+tron-index = { path = "../crates/tron-index" }
+# The node's own pool of transactions sent to it, with its own checks.
+tron-mempool = { path = "../crates/tron-mempool" }
+tonic = "0.12"
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tempfile = "3"
+prost = "0.13"
+prost-types = "0.13"
+hex = "0.4"
+serde_json = "1"
+ethabi = "18"
+
+[dev-dependencies]
+# A proposal's number and the key it sets, for the tests of the networks' parameters.
+tron-consensus = { path = "../crates/tron-consensus" }
+
+# The node's own replacements: they hold only at the root of a workspace, so
+# they are said again here.
+[patch.crates-io]
+revm-interpreter = { path = "../crates/revm-interpreter" }
+revm-handler = { path = "../crates/revm-handler" }
+revm-context-interface = { path = "../crates/revm-context-interface" }
+revm-context = { path = "../crates/revm-context" }
+
+[patch."https://github.com/tidesdb/tidesdb-rs"]
+tidesdb = { path = "../vendor/tidesdb" }

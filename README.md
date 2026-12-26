@@ -881,4 +881,5 @@ This fork continues from upstream v1.4.0. It adds, on top of the upstream node:
 | Peers | Peers that advertise newer blocks are kept through short stalls: [peer retention](docs/local/peer-retention.md) |
 | Nile test network | `chain = "nile"` follows the Nile test network: its genesis, fork numbering and the post-quantum signatures of TIP-899 (Falcon-512 block headers, permissions and precompiles) as the Nile branch of java-tron implements them |
 | Outbound link | A node behind NAT dials out to the program that reads it and lends it its local endpoints; both ends are pinned by certificate: [uplink](crates/uplink/src/lib.rs), [pinned-tls](crates/pinned-tls/src/lib.rs) |
+| memnode | A chain in memory for tests of contracts and services: the node's own block execution, wallet API and firehose without a network or a disk: [memnode](memnode/README.md) |
 | Critical notifications | Conditions that need an operator are posted to a local webhook; any receiver implementing it can be plugged in: [critical-notify](crates/critical-notify/README.md). Without its environment variables reporting is disabled |
