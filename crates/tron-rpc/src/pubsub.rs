@@ -121,6 +121,8 @@ impl PubSubBroker {
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
         self.logs.subscribe()
     }
+    /// The ids of pending transactions (`newPendingTransactions`). One its
+    /// client submits again while it is pending is told again.
     pub fn subscribe_pending_txs(&self) -> broadcast::Receiver<[u8; 32]> {
         self.pending_txs.subscribe()
     }

@@ -3734,6 +3734,13 @@ impl SyncDriver {
         // the meantime; re-issue SyncBlockChain only as a stall safety. Matches
         // java-tron stopping SyncBlockChain at remainNum==0.
         let mut tip_repoll_after: Option<Instant> = None;
+        // The peer has just said we are in step with it: from here it takes
+        // announcements of transactions (java drops them while either side
+        // syncs), so it is told of those pending here that it may not know —
+        // accepted before it was connected (brought back from disk at a
+        // start, or with no peer yet), or while we synced.
+        let mut offer_local_txs = false;
+        let mut tx_offers = TxOffers::default();
         // Per-peer in-flight cap (`p2p.sync_fetch_inflight_per_peer`, clamped
         // to [16,100] by the runtime). The most blocks this connection keeps
         // outstanding to its peer at once — the per-peer back-pressure that
@@ -4058,6 +4065,8 @@ impl SyncDriver {
                     rx,
                     mempool.as_ref(),
                     &peer_adv_receive,
+                    &mut tx_offers,
+                    std::mem::take(&mut offer_local_txs),
                     peer,
                 )
                 .await
@@ -5440,6 +5449,7 @@ impl SyncDriver {
                         // via Inventory(BLOCK) adverts (the READ branch keeps
                         // running) and our tx adverts are accepted in the meantime.
                         tip_repoll_after = Some(Instant::now() + self.tip_repoll_interval());
+                        offer_local_txs = true;
                     }
                 }
                 MessageType::Block => {
@@ -8258,6 +8268,30 @@ fn log_inbound_tx_outcome(outcome: &Result<[u8; 32], MempoolError>) {
     }
 }
 
+/// Most tx hashes one `Inventory` frame carries, so that a pathologically
+/// large pool cannot overflow it; the rest go in the next ones.
+const TX_ADV_PER_FRAME: usize = 4096;
+
+/// What is still to be announced to one peer: each tx hash once, the first
+/// come first, kept until it is sent.
+#[derive(Default)]
+struct TxOffers {
+    queue: std::collections::VecDeque<[u8; 32]>,
+    queued: std::collections::HashSet<[u8; 32]>,
+}
+impl TxOffers {
+    fn push(&mut self, id: [u8; 32]) {
+        if self.queued.insert(id) {
+            self.queue.push_back(id);
+        }
+    }
+    fn pop(&mut self) -> Option<[u8; 32]> {
+        let id = self.queue.pop_front()?;
+        self.queued.remove(&id);
+        Some(id)
+    }
+}
+
 /// Drain the mempool broadcast channel and advertise newly-accepted
 /// tx hashes to `conn` as one `Inventory{type=TRX, ids=[...]}` frame.
 /// Mirrors java-tron's `AdvService.broadcast` → `consumerInvToSpread`
@@ -8269,44 +8303,32 @@ fn log_inbound_tx_outcome(outcome: &Result<[u8; 32], MempoolError>) {
 /// `peer.getAdvInvReceive() == null` check). Non-blocking via
 /// `try_recv`. On a lagged receiver it re-advertises the full resident
 /// pending set, so no accepted tx (including our own local submissions)
-/// is silently dropped from relay.
+/// is silently dropped from relay. With `offer_local` it also announces the
+/// pending transactions submitted at this node, whenever they came. What
+/// does not fit in the frame stays in `offers` for the next drains.
 async fn drain_pending_tx_inventory<S>(
     conn: &mut PeerConnection<S>,
     rx: &mut broadcast::Receiver<[u8; 32]>,
     mempool: &TxMempool,
     adv_receive: &std::collections::HashSet<[u8; 32]>,
+    offers: &mut TxOffers,
+    offer_local: bool,
     peer: &str,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use prost::Message as _;
-    let mut to_advertise: Vec<Vec<u8>> = Vec::new();
     let mut lagged = false;
     loop {
         match rx.try_recv() {
-            Ok(tx_id) => {
-                // Skip hashes the peer already told us about — they
-                // have it (or they advertised it from someone who did),
-                // so re-announcing is wasted bytes.
-                if adv_receive.contains(&tx_id) {
-                    continue;
-                }
-                // Only advertise hashes still resident in the mempool;
-                // if it was evicted between broadcast and drain (e.g.
-                // expiration), the peer would get an ItemNotFound on
-                // pull, which is noisy.
-                if mempool.get(&tx_id).is_none() {
-                    continue;
-                }
-                to_advertise.push(tx_id.to_vec());
-            }
+            Ok(tx_id) => offers.push(tx_id),
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Lagged(n)) => {
                 // The channel overflowed and this receiver skipped `n` tx_ids.
-                // Don't lose them: flag a self-heal pass below that re-advertises
-                // the full resident pending set, so no accepted tx — including
-                // our own local submissions — is ever silently dropped from relay.
+                // Don't lose them: the full resident pending set is announced
+                // below, so no accepted tx — including our own local
+                // submissions — is ever silently dropped from relay.
                 warn!(dropped = n, "mempool broadcast channel lagged; self-healing from pending set");
                 lagged = true;
                 continue;
@@ -8314,20 +8336,20 @@ where
             Err(broadcast::error::TryRecvError::Closed) => break,
         }
     }
-    // Self-heal a lagged receiver: re-advertise resident pending txs the peer
-    // hasn't already told us about, deduped against what we already queued.
-    // Capped per drain so a pathologically-large pool can't overflow one
-    // Inventory frame; any remainder re-advertises on subsequent drains.
     if lagged {
-        const SELF_HEAL_ADV_CAP: usize = 4096;
-        let seen: std::collections::HashSet<Vec<u8>> = to_advertise.iter().cloned().collect();
-        for id in mempool.pending_ids() {
-            if to_advertise.len() >= SELF_HEAL_ADV_CAP {
-                break;
-            }
-            if adv_receive.contains(&id) || seen.contains(&id.to_vec()) {
-                continue;
-            }
+        mempool.pending_ids().into_iter().for_each(|id| offers.push(id));
+    } else if offer_local {
+        mempool.local_pending_ids().into_iter().for_each(|id| offers.push(id));
+    }
+    let mut to_advertise: Vec<Vec<u8>> = Vec::new();
+    while to_advertise.len() < TX_ADV_PER_FRAME {
+        let Some(id) = offers.pop() else { break };
+        // Skip hashes the peer already told us about — they have it (or they
+        // advertised it from someone who did), so re-announcing is wasted
+        // bytes — and those no longer resident in the mempool (evicted or
+        // included meanwhile): the peer would get an ItemNotFound on pull,
+        // which is noisy.
+        if !adv_receive.contains(&id) && mempool.get(&id).is_some() {
             to_advertise.push(id.to_vec());
         }
     }
@@ -9616,7 +9638,7 @@ mod trx_inventory_tests {
         let mut us = PeerConnection::new(a_s);
         let mut peer = PeerConnection::new(b_s);
 
-        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, "test-peer")
+        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, &mut TxOffers::default(), false, "test-peer")
             .await
             .expect("drain ok");
 
@@ -9645,7 +9667,7 @@ mod trx_inventory_tests {
         let mut us = PeerConnection::new(a_s);
         let mut peer = PeerConnection::new(b_s);
 
-        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, "test-peer")
+        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, &mut TxOffers::default(), false, "test-peer")
             .await
             .expect("drain ok");
 
@@ -9654,6 +9676,70 @@ mod trx_inventory_tests {
         let inv = tron_proto::Inventory::decode(frame.payload).unwrap();
         assert_eq!(inv.ids.len(), 1, "id1 must be filtered out");
         assert_eq!(inv.ids[0], id2.to_vec());
+    }
+
+    /// The ids of the one frame a drain sends; none if it sends none.
+    async fn announced(rx: &mut broadcast::Receiver<[u8; 32]>, mempool: &TxMempool, offers: &mut TxOffers, offer_local: bool) -> Vec<[u8; 32]> {
+        let (a_s, b_s) = duplex(1024 * 1024);
+        let (mut us, mut peer) = (PeerConnection::new(a_s), PeerConnection::new(b_s));
+        drain_pending_tx_inventory(&mut us, rx, mempool, &HashSet::new(), offers, offer_local, "test-peer").await.unwrap();
+        drop(us);
+        let Ok(Some(frame)) = peer.next_frame().await else { return vec![] };
+        assert!(!matches!(peer.next_frame().await, Ok(Some(_))), "one frame a drain");
+        let ids = tron_proto::Inventory::decode(frame.payload).unwrap().ids;
+        ids.into_iter().map(|id| id.try_into().unwrap()).collect()
+    }
+
+    /// Submitted again and again between two drains, a transaction is
+    /// announced once and takes no other's place; submitted again after a
+    /// drain, it is announced again.
+    #[tokio::test]
+    async fn a_tx_submitted_many_times_before_a_drain_is_announced_once() {
+        let mempool = TxMempool::new(MempoolConfig { broadcast_buffer: 2 * TX_ADV_PER_FRAME, ..Default::default() });
+        // Accepted before the peer was connected.
+        let before = mempool.submit_local(&build_signed_transfer_bytes(1)).unwrap();
+        let mut rx = mempool.subscribe();
+        let bytes = build_signed_transfer_bytes(2);
+        let id = mempool.submit_local(&bytes).unwrap();
+        for _ in 0..TX_ADV_PER_FRAME {
+            mempool.submit_local(&bytes).unwrap_err();
+        }
+        let mut offers = TxOffers::default();
+        assert_eq!(announced(&mut rx, &mempool, &mut offers, true).await, vec![id, before]);
+        assert!(announced(&mut rx, &mempool, &mut offers, false).await.is_empty());
+        mempool.submit_local(&bytes).unwrap_err();
+        assert_eq!(announced(&mut rx, &mempool, &mut offers, false).await, vec![id]);
+    }
+
+    /// More pending than a frame carries: the rest is announced by the next
+    /// drain with nothing submitted meanwhile, each once, whether they are
+    /// offered or a lagged channel is healed.
+    #[tokio::test]
+    async fn what_does_not_fit_in_a_frame_is_announced_by_the_next() {
+        let count = TX_ADV_PER_FRAME + 100;
+        let config = |buffer| MempoolConfig { max_size: 2 * count, per_sender_cap: 2 * count, broadcast_buffer: buffer, ..Default::default() };
+        for lagged in [false, true] {
+            let mempool = TxMempool::new(config(if lagged { 16 } else { 1024 }));
+            let early = mempool.subscribe();
+            let mut ids: Vec<[u8; 32]> = (0..count)
+                .map(|n| {
+                    let mut tx = tron_proto::Transaction::decode(build_signed_transfer_bytes(1).as_slice()).unwrap();
+                    tx.raw_data.as_mut().unwrap().data = n.to_be_bytes().to_vec();
+                    tx.signature.clear();
+                    tron_types::sign_transaction(&mut tx, &[0x10; 32]).unwrap();
+                    mempool.submit_local(&tx.encode_to_vec()).unwrap()
+                })
+                .collect();
+            let mut rx = if lagged { early } else { mempool.subscribe() };
+            let mut offers = TxOffers::default();
+            let mut told = announced(&mut rx, &mempool, &mut offers, !lagged).await;
+            assert_eq!(told.len(), TX_ADV_PER_FRAME);
+            told.extend(announced(&mut rx, &mempool, &mut offers, false).await);
+            assert!(announced(&mut rx, &mempool, &mut offers, false).await.is_empty());
+            told.sort();
+            ids.sort();
+            assert!(told == ids, "lagged {lagged}: {} of {}", told.len(), ids.len());
+        }
     }
 
     #[tokio::test]
@@ -9666,7 +9752,7 @@ mod trx_inventory_tests {
         let mut us = PeerConnection::new(a_s);
         let mut peer = PeerConnection::new(b_s);
 
-        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, "test-peer")
+        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, &mut TxOffers::default(), false, "test-peer")
             .await
             .expect("drain ok");
 
@@ -9692,7 +9778,7 @@ mod trx_inventory_tests {
         let mut us = PeerConnection::new(a_s);
         let mut peer = PeerConnection::new(b_s);
 
-        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, "test-peer")
+        drain_pending_tx_inventory(&mut us, &mut rx, &mempool, &adv_receive, &mut TxOffers::default(), false, "test-peer")
             .await
             .expect("drain ok");
         drop(us);

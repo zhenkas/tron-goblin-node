@@ -393,3 +393,174 @@ async fn announced_blocks_that_never_come_get_the_peer_ignored_after_three() {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
 }
+
+fn signed_transfer(seed: u8) -> Vec<u8> {
+    use tron_proto::transaction::{contract::ContractType, Contract, Raw};
+    let now = tron_mempool::now_ms();
+    let transfer = tron_proto::TransferContract { owner_address: vec![0x41; 21], to_address: vec![0x42; 21], amount: seed.into() };
+    let mut tx = tron_proto::Transaction {
+        raw_data: Some(Raw {
+            contract: vec![Contract {
+                r#type: ContractType::TransferContract as i32,
+                parameter: Some(prost_types::Any {
+                    type_url: "type.googleapis.com/protocol.TransferContract".into(),
+                    value: transfer.encode_to_vec(),
+                }),
+                ..Default::default()
+            }],
+            expiration: now + 60_000,
+            timestamp: now,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut key = [0x10u8; 32];
+    key[31] = seed;
+    tron_types::sign_transaction(&mut tx, &key).unwrap();
+    tx.encode_to_vec()
+}
+
+/// Read frames until the driver announces transactions, answering its
+/// locators ("you have all I have") and keepalives on the way: the ids, and
+/// whether a locator had been answered before them. `None` after `wait`.
+async fn next_announced(
+    conn: &mut PeerConnection<tokio::net::TcpStream>,
+    genesis: tron_types::BlockId,
+    answered: &mut bool,
+    wait: Duration,
+) -> Option<Vec<Vec<u8>>> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        let frame = match tokio::time::timeout_at(until, conn.next_frame()).await {
+            Ok(Ok(Some(f))) => f,
+            _ => return None,
+        };
+        let reply = match frame.ty {
+            MessageType::Inventory => {
+                let inv = Inventory::decode(frame.payload).unwrap();
+                if inv.r#type == inventory::InventoryType::Trx as i32 {
+                    return Some(inv.ids);
+                }
+                continue;
+            }
+            MessageType::SyncBlockChain => {
+                *answered = true;
+                let inv = ChainInventory {
+                    ids: vec![chain_inventory::BlockId { hash: genesis.as_bytes().to_vec(), number: 0 }],
+                    remain_num: 0,
+                };
+                Frame { ty: MessageType::BlockChainInventory, payload: inv.encode_to_vec().into() }
+            }
+            MessageType::Libp2pKeepAlivePing => {
+                let pong = tron_proto::libp2p::KeepAliveMessage {
+                    timestamp: tron_net::keepalive::keepalive_timestamp_ms(),
+                };
+                Frame { ty: MessageType::Libp2pKeepAlivePong, payload: pong.encode_to_vec().into() }
+            }
+            _ => continue,
+        };
+        conn.send_frame(reply).await.unwrap();
+    }
+}
+
+/// A node that restarts brings its pending transactions back from disk
+/// before any peer is connected. A peer that connects later is told of those
+/// submitted at this node, once it says we are in step with it (it drops
+/// announcements while either side syncs); one relayed to us by another peer
+/// is not told — unless it was before the restart: the disk does not keep
+/// which was which, and all it holds is told. A client that submits one again, still pending, has it
+/// announced again to the peer already connected.
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_connected_after_a_restart_is_told_of_the_transactions_submitted_here() {
+    use tron_mempool::{MempoolConfig, MempoolError, TxMempool};
+    let disk = mem();
+    let ours = signed_transfer(1);
+    let id;
+    let mut kept: Vec<Vec<u8>>;
+    {
+        let before = TxMempool::new(MempoolConfig::default()).with_persistence(disk.clone());
+        id = before.submit_local(&ours).unwrap();
+        kept = vec![id.to_vec(), before.submit(&signed_transfer(3)).unwrap().to_vec()];
+        kept.sort();
+    }
+    let mempool = Arc::new(TxMempool::new(MempoolConfig::default()).with_persistence(disk));
+    assert_eq!(mempool.reload_from_disk().restored, 2);
+    let relayed = signed_transfer(2);
+    mempool.submit(&relayed).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let genesis = genesis_block_id(&mainnet_inputs());
+    let pool = mempool.clone();
+    let mock = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = PeerConnection::new(stream);
+        let from = Endpoint {
+            address: b"127.0.0.1".to_vec(),
+            address_ipv6: Vec::new(),
+            port: bound.port() as i32,
+            node_id: vec![0xAC; 64],
+        };
+        conn.libp2p_handshake(Libp2pHelloInputs { from: from.clone(), network_id: 11_111, version: 2, timestamp_ms: 0 })
+            .await
+            .unwrap();
+        conn.handshake(HelloInputs {
+            from,
+            version: MAINNET_P2P_VERSION,
+            timestamp_ms: 0,
+            genesis,
+            solid: genesis,
+            head: genesis,
+            node_type: 0,
+            lowest_block_num: 0,
+            code_version: b"mock/0.0.1",
+        })
+        .await
+        .unwrap();
+        let mut answered = false;
+        let mut told = next_announced(&mut conn, genesis, &mut answered, Duration::from_secs(3)).await;
+        told.iter_mut().for_each(|ids| ids.sort());
+        assert_eq!(told, Some(kept), "what the disk held, and that alone");
+        assert!(answered, "told while the peer still counts us as syncing, it drops it");
+        // Submitted again by its client, sooner than the next locator.
+        assert_eq!(pool.submit_local(&ours).unwrap_err(), MempoolError::Duplicate);
+        // The connection looks at its pool when anything comes from the peer.
+        let ping = || Frame {
+            ty: MessageType::Libp2pKeepAlivePing,
+            payload: tron_proto::libp2p::KeepAliveMessage { timestamp: tron_net::keepalive::keepalive_timestamp_ms() }
+                .encode_to_vec()
+                .into(),
+        };
+        conn.send_frame(ping()).await.unwrap();
+        let told = next_announced(&mut conn, genesis, &mut answered, Duration::from_secs(2)).await;
+        assert_eq!(told, Some(vec![id.to_vec()]), "submitted again");
+        // Relayed again by a peer it is not: no echo of what others send.
+        assert_eq!(pool.submit(&relayed).unwrap_err(), MempoolError::Duplicate);
+        conn.send_frame(ping()).await.unwrap();
+        assert_eq!(next_announced(&mut conn, genesis, &mut answered, Duration::from_millis(500)).await, None);
+    });
+
+    let (state, blocks_be) = fresh_state();
+    let cfg = SyncConfig {
+        peers: vec![bound.to_string()],
+        max_blocks: None,
+        tail_interval: Duration::from_secs(10),
+        initial_backoff: Duration::from_secs(30),
+        blocks_backend: blocks_be,
+        progress_log_interval: 0,
+        advertise_port: 18888,
+        tip_test: false,
+        p2p_rate_limits: Default::default(),
+        fetch_block_timeout: Duration::from_millis(100),
+        fetch_inflight_per_peer: 64,
+        peer_is_fast_forward: false,
+        follow_tip: false,
+    };
+    let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+    let driver_task = tokio::spawn(async move {
+        SyncDriver::new(state, cfg).with_mempool(mempool).run(shutdown_rx).await
+    });
+    mock.await.expect("mock peer assertions");
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
+}

@@ -157,7 +157,7 @@ fn fd_limit_target(soft: u64, hard: u64) -> Option<u64> {
 /// descriptors once every store is warmed by sync. A 1024/4096 default soft
 /// limit then trips `EMFILE` ("Too many open files") part-way through a sync
 /// (M-21). Databases raise this themselves; soft→hard needs no privilege.
-fn raise_fd_limit() {
+pub(crate) fn raise_fd_limit() {
     // SAFETY: `get/setrlimit` with `RLIMIT_NOFILE` and a stack-owned
     // `rlimit`; no aliasing, both return codes checked.
     unsafe {

@@ -586,6 +586,14 @@ impl OpenedStores {
         data_dir: &Path,
         provider: &tron_chainbase::KvProvider,
     ) -> Result<Self, StorageError> {
+        // Tests open many store sets side by side in one process: together about
+        // a thousand descriptors, the usual soft limit. The daemon raises the
+        // limit at startup; a test process does it with its first store set.
+        #[cfg(test)]
+        {
+            static RAISED: std::sync::Once = std::sync::Once::new();
+            RAISED.call_once(crate::runtime::raise_fd_limit);
+        }
         provider.validate()?;
         let db_root = resolve_db_root(data_dir);
         std::fs::create_dir_all(&db_root).map_err(|e| StorageError::Io {

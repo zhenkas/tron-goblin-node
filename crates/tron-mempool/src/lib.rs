@@ -376,7 +376,8 @@ impl TxMempool {
     }
 
     /// Subscribe to the broadcast channel. Each accepted `submit`
-    /// emits the tx_id. Use [`Self::get`] to fetch the full tx body.
+    /// emits the tx_id, and so does a pending one submitted locally
+    /// again. Use [`Self::get`] to fetch the full tx body.
     pub fn subscribe(&self) -> broadcast::Receiver<[u8; 32]> {
         self.broadcast.subscribe()
     }
@@ -509,17 +510,7 @@ impl TxMempool {
         // check and the final insertion below; the lock at insertion
         // catches it with a second check.
         {
-            let inner = self.inner.lock().unwrap();
-            if inner.pending.contains_key(&tx_id) {
-                return Err(MempoolError::Duplicate);
-            }
-            // Already mined recently? Don't re-admit/re-relay it (java
-            // `transactionIdCache`). Prune-on-read: ignore stale records.
-            if let Some(&expiry) = inner.recently_included.get(&tx_id) {
-                if now_ms < expiry {
-                    return Err(MempoolError::AlreadyIncluded);
-                }
-            }
+            self.refuse_known(&mut self.inner.lock().unwrap(), &tx_id, is_local, now_ms)?;
         }
 
         // State-aware validation (opt-in). Runs the actuator dispatch
@@ -538,14 +529,7 @@ impl TxMempool {
         let mut inner = self.inner.lock().unwrap();
         // Re-check dup after dropping + re-acquiring the lock around
         // the validator call.
-        if inner.pending.contains_key(&tx_id) {
-            return Err(MempoolError::Duplicate);
-        }
-        if let Some(&expiry) = inner.recently_included.get(&tx_id) {
-            if now_ms < expiry {
-                return Err(MempoolError::AlreadyIncluded);
-            }
-        }
+        self.refuse_known(&mut inner, &tx_id, is_local, now_ms)?;
 
         // Age out expired / timed-out txs before the cap check, so a
         // steady stream of fresh txs (and the running sweep) keep the
@@ -596,6 +580,26 @@ impl TxMempool {
             Err(_) => debug!(tx_id = %hex_short(&tx_id), "broadcast: no subscribers"),
         }
         Ok(tx_id)
+    }
+
+    /// Refuses a transaction the pool holds, or one mined recently: not to be
+    /// admitted or relayed again (java `transactionIdCache`; stale records
+    /// are ignored). One held that comes from this node's own client is in no
+    /// block yet, and the peers may not have heard of it (none was connected,
+    /// or they were syncing): it is announced once more, and is ours to
+    /// announce from now on, whoever brought it first.
+    fn refuse_known(&self, inner: &mut Inner, tx_id: &[u8; 32], is_local: bool, now_ms: i64) -> Result<(), MempoolError> {
+        if let Some(held) = inner.pending.get_mut(tx_id) {
+            if is_local {
+                held.local = true;
+                let _ = self.broadcast.send(*tx_id);
+            }
+            return Err(MempoolError::Duplicate);
+        }
+        match inner.recently_included.get(tx_id) {
+            Some(&expiry) if now_ms < expiry => Err(MempoolError::AlreadyIncluded),
+            _ => Ok(()),
+        }
     }
 
     /// The pool's caps, then the transaction in: under the pool's lock.
@@ -658,6 +662,13 @@ impl TxMempool {
 
     pub fn pending_ids(&self) -> Vec<[u8; 32]> {
         self.inner.lock().unwrap().pending.keys().copied().collect()
+    }
+
+    /// The pending txs submitted at this node, without those only relayed to
+    /// it. The disk does not keep which was which: all brought back from it
+    /// at a start count as submitted here ([`Self::reload_from_disk`]).
+    pub fn local_pending_ids(&self) -> Vec<[u8; 32]> {
+        self.inner.lock().unwrap().pending.values().filter(|p| p.local).map(|p| p.tx_id).collect()
     }
 
     pub fn get(&self, tx_id: &[u8; 32]) -> Option<PendingTx> {
@@ -1329,6 +1340,44 @@ mod tests {
         let id = m.submit(&bytes).unwrap();
         let received = rx.recv().await.expect("recv");
         assert_eq!(received, id);
+    }
+
+    /// A tx given by a client and by a peer at once: whichever of them is
+    /// past the first look for it while the other is admitted, the pool holds
+    /// it once and as its own, and announces it for its client.
+    #[test]
+    fn a_tx_a_peer_brings_while_its_client_submits_it_is_the_nodes_own() {
+        use std::sync::mpsc::channel;
+        for local_waits in [true, false] {
+            let ((entered, at_validator), (go, may_go)) = (channel(), channel::<()>());
+            let (first, may_go) = (std::sync::atomic::AtomicBool::new(true), Mutex::new(may_go));
+            let entered = Mutex::new(entered);
+            let m = Arc::new(TxMempool::new(MempoolConfig::default()).with_validator(Box::new(move |_: &Admission<'_>| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    entered.lock().unwrap().send(()).unwrap();
+                    may_go.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            })));
+            let mut rx = m.subscribe();
+            let bytes = signed_tx(1, 60_000);
+            let submit = |m: &TxMempool, bytes: &[u8], local: bool| if local { m.submit_local(bytes) } else { m.submit(bytes) };
+            let waiting = std::thread::spawn({
+                let (m, bytes) = (m.clone(), bytes.clone());
+                move || submit(&m, &bytes, local_waits)
+            });
+            at_validator.recv().unwrap();
+            let id = submit(&m, &bytes, !local_waits).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), id);
+            go.send(()).unwrap();
+            assert_eq!(waiting.join().unwrap(), Err(MempoolError::Duplicate));
+            assert_eq!((m.pending_count(), m.local_pending_ids()), (1, vec![id]), "{local_waits}");
+            assert_eq!(rx.try_recv().ok(), local_waits.then_some(id), "announced for its client");
+            // A peer bringing it again changes nothing.
+            assert_eq!(m.submit(&bytes), Err(MempoolError::Duplicate));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(m.local_pending_ids(), vec![id]);
+        }
     }
 
     #[test]
