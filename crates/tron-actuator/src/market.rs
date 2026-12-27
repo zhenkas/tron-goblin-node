@@ -91,7 +91,7 @@ pub fn validate_market_sell_asset(
     require_market_enabled(dyn_props)?;
     let owner = require_owner(&contract.owner_address)?;
 
-    let account = accounts
+    let mut account = accounts
         .get(&owner)?
         .ok_or(ActuatorError::OwnerAccountMissing)?;
 
@@ -155,7 +155,7 @@ pub fn validate_market_sell_asset(
         if !asset_exists(dyn_props, asset_v1, asset_v2, sell_id)? {
             return Err(ActuatorError::MarketSellTokenMissing);
         }
-        if !asset_balance_enough_v2_impl(&account, sell_id, contract.sell_token_quantity) {
+        if !asset_balance_enough_v2_impl(&mut account, sell_id, contract.sell_token_quantity)? {
             return Err(ActuatorError::InsufficientAssetBalance {
                 has: asset_v2_balance_impl(&account, sell_id),
                 needs: contract.sell_token_quantity,

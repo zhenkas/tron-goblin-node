@@ -876,6 +876,9 @@ pub(crate) fn debit_asset(
     // active it lives in the V2 `asset_v2` map (keyed by token id). The caller
     // passes the name at flag=0 and the id at flag=1 to match.
     let flag0 = dyn_props.allow_same_token_name().unwrap_or(0) == 0;
+    if !flag0 {
+        tron_chainbase::import_asset(account, key)?;
+    }
     let map = if flag0 { &mut account.asset } else { &mut account.asset_v2 };
     let updated = match map.get_mut(key) {
         Some(slot) if *slot >= amount => {
@@ -918,6 +921,9 @@ pub(crate) fn credit_asset(
     // (name-keyed) map before the proposal and the V2 `asset_v2` (id-keyed) map
     // after it.
     let flag0 = dyn_props.allow_same_token_name().unwrap_or(0) == 0;
+    if !flag0 {
+        tron_chainbase::import_asset(account, key)?;
+    }
     let map = if flag0 { &mut account.asset } else { &mut account.asset_v2 };
     let slot = map.entry(key.to_string()).or_insert(0);
     *slot = check_add(*slot, amount)?;

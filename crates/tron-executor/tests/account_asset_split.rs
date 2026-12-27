@@ -155,6 +155,11 @@ fn transfer_asset_tx(amount: i64, nonce: i64) -> Transaction {
         to_address: BOB.to_vec(),
         amount,
     };
+    raw_tx(ContractType::TransferAssetContract, tc.encode_to_vec(), nonce)
+}
+
+/// ALICE's transaction with this contract.
+fn raw_tx(kind: ContractType, contract: Vec<u8>, nonce: i64) -> Transaction {
     let mut tx = Transaction {
         raw_data: Some(TxRaw {
             ref_block_bytes: vec![0, 1],
@@ -164,10 +169,10 @@ fn transfer_asset_tx(amount: i64, nonce: i64) -> Transaction {
             auths: Vec::new(),
             data: Vec::new(),
             contract: vec![TxContract {
-                r#type: ContractType::TransferAssetContract as i32,
+                r#type: kind as i32,
                 parameter: Some(Any {
-                    type_url: "type.googleapis.com/protocol.TransferAssetContract".into(),
-                    value: tc.encode_to_vec(),
+                    type_url: format!("type.googleapis.com/protocol.{}", kind.as_str_name()),
+                    value: contract,
                 }),
                 provider: Vec::new(),
                 contract_name: Vec::new(),
@@ -421,4 +426,171 @@ fn accounts_stay_inline_while_the_optimization_is_off() {
     assert_eq!(alice.asset_v2.get(TOKEN), Some(&70));
     assert_eq!(row(&state, ALICE, TOKEN), None);
     assert_eq!(row(&state, ALICE, STALE_TOKEN), Some(55));
+}
+
+/// ALICE as a block before left her: optimized, 120 TOKEN and 7 IDLE_TOKEN in
+/// the rows, nothing inline.
+fn state_with_rows() -> StateBackends {
+    let state = seeded_state();
+    let alice = Address::from_raw(ALICE);
+    let accounts = AccountStore::new(state.accounts.clone());
+    let mut account = accounts.get(&alice).unwrap().unwrap();
+    account.asset.clear();
+    account.asset_v2.clear();
+    account.asset_optimized = true;
+    accounts.put(&alice, &account).unwrap();
+    let rows = AccountAssetStore::new(state.account_asset.clone().unwrap());
+    rows.put(&alice, TOKEN.as_bytes(), 120).unwrap();
+    rows.put(&alice, IDLE_TOKEN.as_bytes(), 7).unwrap();
+    let dp = DynamicPropertiesStore::new(state.dyn_props.clone());
+    dp.put_long(b"EXCHANGE_CREATE_FEE", 1);
+    dp.put_long(b"ALLOW_HARDEN_EXCHANGE_CALCULATION", 1);
+    dp.put_long(b"ALLOW_MARKET_TRANSACTION", 1);
+    state
+}
+
+/// Each transaction in a block of its own: every one finds ALICE's balances in
+/// the rows only, and leaves them as given beside it.
+fn each_block_leaves(steps: Vec<(ContractType, Vec<u8>, Option<i64>)>) {
+    let state = state_with_rows();
+    let undo = BlockUndoStore::new(mem());
+    let cp = CheckPointV2::new(&tmp_checkpoint_root("rows"));
+    let before = snapshot(&state);
+    let count = steps.len() as i64;
+    for (n, (kind, contract, left)) in (1..).zip(steps) {
+        let r = execute_block_with_undo_checkpoint_and_config(
+            &state,
+            &block(n, vec![raw_tx(kind, contract, n)]),
+            None,
+            &undo,
+            &cp,
+            &ExecConfig::unsigned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.failures(), 0, "block {n}, {kind:?}: {:?}", r.tx_results);
+        assert_stored_form(&state, ALICE);
+        assert_eq!(row(&state, ALICE, TOKEN), left, "block {n}, {kind:?}");
+        assert_eq!(row(&state, ALICE, IDLE_TOKEN), Some(7), "block {n}, {kind:?}");
+    }
+    for n in (1..=count).rev() {
+        rollback_block(&state, n, &undo).unwrap();
+    }
+    assert_eq!(snapshot(&state), before);
+}
+
+/// Nile 73934361..73934364: an exchange made, injected into, and taken out of
+/// in two parts by an owner whose tokens lie in the rows.
+#[test]
+fn an_exchange_owner_pays_and_is_paid_from_the_rows() {
+    let _g = lock();
+    use tron_proto::{ExchangeCreateContract, ExchangeInjectContract, ExchangeWithdrawContract};
+    let withdraw = |quant| {
+        ExchangeWithdrawContract {
+            owner_address: ALICE.to_vec(),
+            exchange_id: 1,
+            token_id: TOKEN.as_bytes().to_vec(),
+            quant,
+        }
+        .encode_to_vec()
+    };
+    each_block_leaves(vec![
+        (
+            ContractType::ExchangeCreateContract,
+            ExchangeCreateContract {
+                owner_address: ALICE.to_vec(),
+                first_token_id: b"_".to_vec(),
+                first_token_balance: 1000,
+                second_token_id: TOKEN.as_bytes().to_vec(),
+                second_token_balance: 100,
+            }
+            .encode_to_vec(),
+            Some(20),
+        ),
+        (
+            ContractType::ExchangeInjectContract,
+            ExchangeInjectContract {
+                owner_address: ALICE.to_vec(),
+                exchange_id: 1,
+                token_id: TOKEN.as_bytes().to_vec(),
+                quant: 10,
+            }
+            .encode_to_vec(),
+            Some(10),
+        ),
+        (ContractType::ExchangeWithdrawContract, withdraw(10), Some(20)),
+        (ContractType::ExchangeWithdrawContract, withdraw(100), Some(120)),
+    ]);
+}
+
+/// A swap both ways: the sold token leaves the row, the bought one adds to it.
+#[test]
+fn a_swap_moves_the_balance_in_the_rows() {
+    let _g = lock();
+    use tron_proto::{ExchangeCreateContract, ExchangeTransactionContract};
+    let swap = |token: &[u8], quant| {
+        ExchangeTransactionContract {
+            owner_address: ALICE.to_vec(),
+            exchange_id: 1,
+            token_id: token.to_vec(),
+            quant,
+            expected: 1,
+        }
+        .encode_to_vec()
+    };
+    each_block_leaves(vec![
+        (
+            ContractType::ExchangeCreateContract,
+            ExchangeCreateContract {
+                owner_address: ALICE.to_vec(),
+                first_token_id: b"_".to_vec(),
+                first_token_balance: 100_000,
+                second_token_id: TOKEN.as_bytes().to_vec(),
+                second_token_balance: 100,
+            }
+            .encode_to_vec(),
+            Some(20),
+        ),
+        (ContractType::ExchangeTransactionContract, swap(TOKEN.as_bytes(), 10), Some(10)),
+        // The exchange holds 90910 TRX and 110 TOKEN now: 110 * 50000 / 140910 = 39.
+        (ContractType::ExchangeTransactionContract, swap(b"_", 50_000), Some(49)),
+    ]);
+}
+
+/// An order set aside from the row, and given back to it when cancelled.
+#[test]
+fn a_market_order_takes_from_the_rows_and_gives_back() {
+    let _g = lock();
+    use tron_proto::{MarketCancelOrderContract, MarketSellAssetContract};
+    // java MarketUtils.calculateOrderId: owner, the two ids in slots of 19, count 0.
+    let mut id = ALICE.to_vec();
+    for token in [TOKEN.as_bytes(), b"_"] {
+        let mut slot = [0u8; 19];
+        slot[..token.len()].copy_from_slice(token);
+        id.extend_from_slice(&slot);
+    }
+    id.extend_from_slice(&0i64.to_be_bytes());
+    each_block_leaves(vec![
+        (
+            ContractType::MarketSellAssetContract,
+            MarketSellAssetContract {
+                owner_address: ALICE.to_vec(),
+                sell_token_id: TOKEN.as_bytes().to_vec(),
+                sell_token_quantity: 50,
+                buy_token_id: b"_".to_vec(),
+                buy_token_quantity: 5,
+            }
+            .encode_to_vec(),
+            Some(70),
+        ),
+        (
+            ContractType::MarketCancelOrderContract,
+            MarketCancelOrderContract {
+                owner_address: ALICE.to_vec(),
+                order_id: tron_crypto::hash::keccak256(&id).to_vec(),
+            }
+            .encode_to_vec(),
+            Some(120),
+        ),
+    ]);
 }

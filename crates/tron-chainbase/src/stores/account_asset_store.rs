@@ -50,6 +50,31 @@ pub fn import_all_asset(account: &mut Account) {
     }
 }
 
+/// java-tron's `AssetUtil.importAsset`: the one TRC-10 balance of an
+/// asset-optimized account that is about to be read or changed. An inline entry
+/// is newer than the row and stays. java calls it inside
+/// `assetBalanceEnoughV2`, `addAssetAmountV2` and `reduceAssetAmountV2`, so no
+/// caller of theirs can forget it: a credit to a balance not imported would
+/// overwrite the row with the credited amount alone.
+pub fn import_asset(account: &mut Account, asset_id: &str) -> Result<(), StoreError> {
+    if !account.asset_optimized
+        || account.address.len() != ADDRESS_LENGTH
+        || account.asset_v2.contains_key(asset_id)
+    {
+        return Ok(());
+    }
+    let Some(backend) = ACCOUNT_ASSET_BACKEND.get() else {
+        return Ok(());
+    };
+    let mut addr = [0u8; ADDRESS_LENGTH];
+    addr.copy_from_slice(&account.address);
+    let rows = AccountAssetStore::new(backend.clone());
+    if let Some(balance) = rows.get(&Address::from_raw(addr), asset_id.as_bytes())? {
+        account.asset_v2.insert(asset_id.to_string(), balance);
+    }
+    Ok(())
+}
+
 /// Diagnostic: return the raw `(asset_id_string, balance)` rows the global
 /// account-asset backend holds for `owner`, IGNORING the per-account
 /// `asset_optimized` flag. Used only by env-gated SELFDESTRUCT tracing to tell

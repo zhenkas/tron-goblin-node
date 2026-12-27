@@ -60,7 +60,7 @@ pub fn validate_exchange_create(
 ) -> Result<(), ActuatorError> {
     require_exchange_open(dyn_props, |level| level >= 1)?;
     let owner = require_owner(&contract.owner_address)?;
-    let account = accounts
+    let mut account = accounts
         .get(&owner)?
         .ok_or(ActuatorError::OwnerAccountMissing)?;
     let fee = dyn_props.get_long(b"EXCHANGE_CREATE_FEE").unwrap_or(1_024_000_000);
@@ -110,7 +110,7 @@ pub fn validate_exchange_create(
             if account.balance < needed {
                 return Err(ActuatorError::InsufficientBalance { balance: account.balance, needed });
             }
-        } else if !exchange_balance_enough(&account, dyn_props, token_id, token_balance) {
+        } else if !exchange_balance_enough(&mut account, dyn_props, token_id, token_balance)? {
             return Err(ActuatorError::InsufficientAssetBalance {
                 has: exchange_token_balance(&account, dyn_props, token_id),
                 needs: token_balance,
@@ -205,10 +205,6 @@ pub fn validate_exchange_inject(
     let mut account = accounts
         .get(&owner)?
         .ok_or(ActuatorError::OwnerAccountMissing)?;
-    // Merge an asset-optimized account's TRC-10 balances inline before the
-    // owner-balance checks below, so they see the full balance java's
-    // getAssetMapV2 reports (the transfer path does the same).
-    tron_chainbase::import_all_asset(&mut account);
     // calcFee() == 0 for exchange inject; the fee balance check is a no-op.
     let exchange = read_exchange_final(v1, v2, dyn_props, contract.exchange_id)?;
     if exchange.creator_address != owner.as_bytes() {
@@ -294,9 +290,9 @@ pub fn validate_exchange_inject(
                 needed: token_quant,
             });
         }
-    } else if !exchange_balance_enough(&account, dyn_props,token_id, token_quant) {
+    } else if !exchange_balance_enough(&mut account, dyn_props, token_id, token_quant)? {
         return Err(ActuatorError::InsufficientAssetBalance {
-            has: exchange_token_balance(&account, dyn_props,token_id),
+            has: exchange_token_balance(&account, dyn_props, token_id),
             needs: token_quant,
         });
     }
@@ -308,9 +304,9 @@ pub fn validate_exchange_inject(
                 needed: another_token_quant,
             });
         }
-    } else if !exchange_balance_enough(&account, dyn_props,another_id, another_token_quant) {
+    } else if !exchange_balance_enough(&mut account, dyn_props, another_id, another_token_quant)? {
         return Err(ActuatorError::InsufficientAssetBalance {
-            has: exchange_token_balance(&account, dyn_props,another_id),
+            has: exchange_token_balance(&account, dyn_props, another_id),
             needs: another_token_quant,
         });
     }
@@ -621,7 +617,7 @@ pub fn validate_exchange_transaction(
         ));
     }
     let owner = require_owner(&contract.owner_address)?;
-    let account = accounts
+    let mut account = accounts
         .get(&owner)?
         .ok_or(ActuatorError::OwnerAccountMissing)?;
 
@@ -679,15 +675,11 @@ pub fn validate_exchange_transaction(
                 needed,
             });
         }
-    } else {
-        let mut acct = account.clone();
-        tron_chainbase::import_all_asset(&mut acct);
-        if !exchange_balance_enough(&acct, dyn_props, token_id, token_quant) {
-            return Err(ActuatorError::InsufficientAssetBalance {
-                has: exchange_token_balance(&acct, dyn_props, token_id),
-                needs: token_quant,
-            });
-        }
+    } else if !exchange_balance_enough(&mut account, dyn_props, token_id, token_quant)? {
+        return Err(ActuatorError::InsufficientAssetBalance {
+            has: exchange_token_balance(&account, dyn_props, token_id),
+            needs: token_quant,
+        });
     }
 
     // java: anotherTokenQuant = exchangeCapsule.transaction(tokenID, tokenQuant)
@@ -1036,13 +1028,15 @@ fn is_number(id: &[u8]) -> bool {
 
 /// Mirrors java `AccountCapsule.assetBalanceEnoughV2` on the allowSameTokenName
 /// == 1 path: the asset-V2 slot must exist and hold at least `amount`, and
-/// `amount` must be positive.
-fn asset_balance_enough_v2(account: &tron_proto::Account, token_id: &[u8], amount: i64) -> bool {
-    if amount <= 0 {
-        return false;
-    }
+/// `amount` must be positive. Like java's, it imports the balance it reads.
+fn asset_balance_enough_v2(
+    account: &mut tron_proto::Account,
+    token_id: &[u8],
+    amount: i64,
+) -> Result<bool, ActuatorError> {
     let key = String::from_utf8_lossy(token_id).into_owned();
-    matches!(account.asset_v2.get(&key), Some(&balance) if amount <= balance)
+    tron_chainbase::import_asset(account, &key)?;
+    Ok(amount > 0 && matches!(account.asset_v2.get(&key), Some(&balance) if amount <= balance))
 }
 
 /// Current asset-V2 balance for `token_id` (0 if absent), for error reporting.
@@ -1073,15 +1067,15 @@ fn exchange_token_balance(
 }
 
 fn exchange_balance_enough(
-    account: &tron_proto::Account,
+    account: &mut tron_proto::Account,
     dyn_props: &DynamicPropertiesStore,
     token_id: &[u8],
     amount: i64,
-) -> bool {
-    if amount <= 0 {
-        return false;
+) -> Result<bool, ActuatorError> {
+    if dyn_props.allow_same_token_name().unwrap_or(0) != 0 {
+        tron_chainbase::import_asset(account, &String::from_utf8_lossy(token_id))?;
     }
-    exchange_token_balance(account, dyn_props, token_id) >= amount
+    Ok(amount > 0 && exchange_token_balance(account, dyn_props, token_id) >= amount)
 }
 
 /// Mirrors java `BigDecimal(numer).divide(BigDecimal(denom), 4,
@@ -1123,10 +1117,10 @@ pub fn is_number_impl(id: &[u8]) -> bool {
 /// Mirrors java `AccountCapsule.assetBalanceEnoughV2` on the
 /// `allowSameTokenName == 1` path.
 pub fn asset_balance_enough_v2_impl(
-    account: &tron_proto::Account,
+    account: &mut tron_proto::Account,
     token_id: &[u8],
     amount: i64,
-) -> bool {
+) -> Result<bool, ActuatorError> {
     asset_balance_enough_v2(account, token_id, amount)
 }
 
@@ -1172,6 +1166,7 @@ fn debit_token(
         return Ok(());
     }
     let key = String::from_utf8_lossy(token_id).into_owned();
+    tron_chainbase::import_asset(account, &key)?;
     let slot = account
         .asset_v2
         .get_mut(&key)
@@ -1199,6 +1194,7 @@ fn credit_token(
         return Ok(());
     }
     let key = String::from_utf8_lossy(token_id).into_owned();
+    tron_chainbase::import_asset(account, &key)?;
     let slot = account.asset_v2.entry(key).or_insert(0);
     *slot = check_add(*slot, amount)?;
     Ok(())
